@@ -166,7 +166,9 @@ def canonical_suffix_shift(u: Sequence[int], x: int) -> int:
     k_len, w, c_u = affine_parameters(u)
     if w < 1:
         raise ValueError("canonical_suffix_shift requires parityWeight(u) >= 1")
-    return dlog2_shift_mod_pow3(w, (1 << k_len) * x, c_u)
+    p3_w = 3**w
+    scaled_x = (pow(2, k_len, p3_w) * x) if k_len > 64 else ((1 << k_len) * x)
+    return dlog2_shift_mod_pow3(w, scaled_x, c_u)
 
 
 def exact_backward_quotient(x: int, u: Sequence[int], q: int = 0) -> int:
@@ -182,13 +184,15 @@ def exact_backward_quotient(x: int, u: Sequence[int], q: int = 0) -> int:
     k_len, w, c_u = affine_parameters(u)
     if w < 1:
         raise ValueError("exact_backward_quotient requires parityWeight(u) >= 1")
-    a = dlog2_shift_mod_pow3(w, (1 << k_len) * x, c_u)
-    shift = a + q * (2 * (3 ** (w - 1)))
-    num = (1 << (k_len + shift)) * x - c_u
     p3_w = 3**w
-    if num % p3_w != 0:
+    scaled_x = (pow(2, k_len, p3_w) * x) if k_len > 64 else ((1 << k_len) * x)
+    a = dlog2_shift_mod_pow3(w, scaled_x, c_u)
+    shift = a + q * (2 * (p3_w // 3))
+    num = (1 << (k_len + shift)) * x - c_u
+    quot, rem = divmod(num, p3_w)
+    if rem != 0:
         raise AssertionError("Internal error: 3^w exact divisibility failed")
-    return num // p3_w
+    return quot
 
 
 def is_core_parity_word(u: Sequence[int]) -> bool:
@@ -1540,10 +1544,28 @@ def is_first_hit_one_pair(u: Sequence[int], q: int = 0) -> bool:
     y = exact_backward_quotient(1, u, q)
     total_steps = backward_one_total_steps(u, q)
     cur = y
-    for _ in range(total_steps):
+    steps_done = 0
+    while steps_done < total_steps:
         if cur == 1:
             return False
-        cur = collatz_compressed_int(cur)
+        if (cur & 1) == 0 and cur > 0:
+            tz = (cur & -cur).bit_length() - 1
+            odd_part = cur >> tz
+            rem = total_steps - steps_done
+            if odd_part == 1:
+                if tz < rem:
+                    return False
+                if tz == rem:
+                    return True
+                cur >>= rem
+                steps_done = total_steps
+            else:
+                step_jump = tz if tz <= rem else rem
+                cur >>= step_jump
+                steps_done += step_jump
+        else:
+            cur = collatz_compressed_int(cur)
+            steps_done += 1
     if cur != 1:
         raise AssertionError("exact_backward_quotient(1, u, q) failed to reach 1 at total_steps")
     return True

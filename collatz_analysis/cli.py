@@ -337,6 +337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_wave17_whole_space_campaign,
         run_wave18_whole_space_campaign,
         run_wave19_whole_space_campaign,
+        run_wave20_whole_space_campaign,
     )
 
     w4 = run_wave4_whole_space_campaign()
@@ -975,6 +976,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"T_diamond16={w19_d16_ok}, D={w19_d_ok}"
     )
 
+    w20 = run_wave20_whole_space_campaign()
+    w20a = w20["front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k"]
+    w20b = w20["front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox"]
+    w20c = w20["front_c_complete_5gram_debruijn_exp_and_diamond17"]
+    w20d = w20["front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy"]
+    w20_a_ok = (
+        bool(w20a["c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified"])
+        and bool(w20a["simultaneous_full_nonblocktri_3d_4d_farkas_verified"])
+        and bool(w20a["dp2_no_1_35_cycles_and_alt_k_spike_exclusions_verified"])
+    )
+    w20_b_ok = (
+        bool(w20b["laurent_16x16_t4u4_u6_to_9_and_tropical_2adic_3adic_verified"])
+        and bool(w20b["laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_verified"])
+        and bool(w20b["alt_k_spike_multiprime_hensel_brox_and_9block_verified"])
+    )
+    w20_c_ok = bool(w20c["five_gram_debruijn_syzygies_and_16_periodic_families_verified"])
+    w20_d17_ok = (
+        bool(w20c["cousin_diamond17_outside_cones4to18_descent_verified"])
+        and bool(w20c["cousin_diamond17_cone18_15tier_cascade_verified"])
+        and bool(w20c["cousin_diamond17_hensel_inv_and_int_q6_verified"])
+        and bool(w20c["cousin_diamond17_countermodels_verified"])
+    )
+    w20_d_ok = (
+        bool(w20d["markov_mod3188646_and_mod8192_prefix432_lift_verified"])
+        and bool(w20d["all216_len12_escapes_verified"])
+        and bool(w20d["mod2187_and_mod6561_stalls_verified"])
+        and bool(w20d["sub125_6bit_collision_rate_7_over_26_exponential_occupancy_verified"])
+    )
+    print(f"\n[Wave 20 Whole-Space Proof Loop] Quad-Norm + Full Non-Block-Tri 3D/4D Farkas & 35-Cyc/Alt-k DP2, 16x16 u<=9+Trop/12x12 u<=13+Mod729/Alt Hensel Brox, 5-Gram (0,inf)^32/T_diamond17 & Mod-3188646/Sub-125 2^((7*(M-124))/26):")
+    print(
+        f"  - Universality & witness gates ({w20['witness_bank_total_entries']} wits, {w20['witness_bank_falsified_count']} hyps): "
+        f"u-gate={w20['universality_gate_passed']}, ground-truth={w20['witness_bank_ground_truth_verified']}, verdict={w20['verdict']}"
+    )
+    print(
+        f"  - Fronts A & B (Quad-norm d>=0 + full non-block-tri 3D/4D Farkas/35-cyc+alt-k DP2, 16x16 u<=9+trop/12x12 u<=13+mod729 & alt Brox): "
+        f"A={w20_a_ok}, B={w20_b_ok}"
+    )
+    print(
+        f"  - Fronts C & D (Complete 5-gram De Bruijn (0,inf)^32 exp, T_diamond17 omega^15 & mod3188646/2^((7*(M-124))/26) M0=124<=125 rate=7/26>1/4): "
+        f"C={w20_c_ok}, "
+        f"T_diamond17={w20_d17_ok}, D={w20_d_ok}"
+    )
+
     lean4 = verify_lean4_kernel_proofs()
     print(f"\n[Lean 4 Kernel Verification] CollatzFormal.lean Live Compiler & #print axioms Audit:")
     if lean4["lean_available"]:
@@ -1027,6 +1071,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         and bool(w17["passed"])
         and bool(w18["passed"])
         and bool(w19["passed"])
+        and bool(w20["passed"])
         and lean4_ok
     )
     return 0 if summary_ok else 1

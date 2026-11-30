@@ -34,4 +34,6 @@ import CollatzFormal.Wave18WholeSpaceCore
 import CollatzFormal.Wave18WholeSpace
 import CollatzFormal.Wave19WholeSpaceCore
 import CollatzFormal.Wave19WholeSpace
+import CollatzFormal.Wave20WholeSpaceCore
+import CollatzFormal.Wave20WholeSpace
 

@@ -343,7 +343,9 @@ class TestFrontierReductionsAndNoGoTheorems(unittest.TestCase):
         self.assertEqual(res_71["bottleneck_at_next_m"]["convergent_index"], 43)
 
     def test_full_proof_suite_report(self) -> None:
-        report = generate_full_proof_suite_report()
+        from collatz_analysis.tests.test_cs_cegar_redteam import _get_cached_full_proof_suite_report
+
+        report = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertEqual(
             report["theorem_14_unconditional_mcycle_nonexistence"]["barina_2_pow_71_max_m"],
             91,
@@ -1005,8 +1007,10 @@ class TestGoalExtensionsTheorems19To22(unittest.TestCase):
             fp._LEAN4_AUDIT_CACHE.update(saved_cache)
 
         # 6. CLI --summary handles timed-out kernel audit cleanly with exit code 1 & diagnostic line
+        from collatz_analysis.tests.test_cs_cegar_redteam import _fast_unrelated_cli_theorems
+
         buf_cli = io.StringIO()
-        with mock.patch(
+        with _fast_unrelated_cli_theorems(), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value=res_s2,
         ), contextlib.redirect_stdout(buf_cli):
@@ -1075,6 +1079,143 @@ class TestGoalExtensionsTheorems19To22(unittest.TestCase):
             f"Grandchild pipe inheritance delayed TimeoutExpired to {dt_tree:.3f}s (expected < 5.0s for 8s grandchild)",
         )
         self.assertIn("partial-before-timeout", fp._decode_proc_stream(cm_tree.exception.stdout))
+
+        # 11. Comment-stripper boundary cases, warm stat-cache deepcopy isolation, mtime invalidation,
+        #     and bypass_cache=False mock safety (subprocess.run / find_lean4_executable / find_lake_executable)
+        self.assertEqual(fp._strip_lean_comments(""), "")
+        self.assertEqual(fp._strip_lean_comments("-- eof comment"), "")
+        self.assertEqual(fp._strip_lean_comments("/- unclosed\nline2"), "\n")
+        self.assertEqual(fp._strip_lean_comments("/-/x-/-/y"), "-/y")
+        self.assertEqual(fp._strip_lean_comments("/-/-x-/-/y"), "y")
+        self.assertEqual(
+            fp._strip_lean_comments("-- /-\ntheorem ok : True := trivial"),
+            "\ntheorem ok : True := trivial",
+        )
+        self.assertEqual(
+            fp._strip_lean_comments("/- outer /- inner -- still comment -/\nouter -/keep"),
+            "\nkeep",
+        )
+
+        warm_res = verify_lean4_kernel_proofs()
+        if warm_res["lean_available"] and warm_res["pure_kernel_verified"]:
+            warm_res["pure_kernel_verified"] = False
+            warm_res["axioms_by_theorem"]["mutated_dummy"] = ["sorryAx"]
+            warm_res2 = verify_lean4_kernel_proofs()
+            self.assertTrue(warm_res2["pure_kernel_verified"])
+            self.assertNotIn("mutated_dummy", warm_res2["axioms_by_theorem"])
+
+            with mock.patch(
+                "collatz_analysis.formal_proofs.subprocess.run",
+                return_value=subprocess.CompletedProcess(["lean"], 1, stdout="", stderr="mock-no-bypass"),
+            ) as m_sub_nb:
+                res_nb_sub = verify_lean4_kernel_proofs(timeout_sec=15.0, bypass_cache=False)
+            self.assertTrue(m_sub_nb.called)
+            self.assertFalse(res_nb_sub["pure_kernel_verified"])
+            self.assertIn("mock-no-bypass", str(res_nb_sub["stderr"]))
+
+            with mock.patch("collatz_analysis.formal_proofs.find_lean4_executable", return_value=None):
+                res_nb_nolean = verify_lean4_kernel_proofs(timeout_sec=10.0, bypass_cache=False)
+            self.assertFalse(res_nb_nolean["lean_available"])
+
+            with mock.patch("collatz_analysis.formal_proofs.find_lake_executable", return_value=None):
+                res_nb_nolake = verify_lean4_kernel_proofs(timeout_sec=15.0, bypass_cache=False)
+            self.assertFalse(res_nb_nolake["pure_kernel_verified"])
+            self.assertIn("Lake executable not found", str(res_nb_nolake["stderr"]))
+
+            # Mocking _run_process_tree_bounded / subprocess.Popen with bypass_cache=False must bypass cache
+            with mock.patch.object(
+                fp,
+                "_run_process_tree_bounded",
+                return_value=subprocess.CompletedProcess(["lean"], 1, stdout="", stderr="mock-ptb-no-bypass"),
+            ) as m_ptb_nb:
+                res_nb_ptb = verify_lean4_kernel_proofs(timeout_sec=15.0, bypass_cache=False)
+            self.assertTrue(m_ptb_nb.called)
+            self.assertFalse(res_nb_ptb["pure_kernel_verified"])
+            self.assertIn("mock-ptb-no-bypass", str(res_nb_ptb["stderr"]))
+
+            # External .lean path outside pkg_dir in get_collatz_lean_files must not crash relative_to(pkg_dir)
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as ext_td:
+                ext_lean = Path(ext_td) / "ExternalProbe.lean"
+                ext_lean.write_text("theorem ext_ok : True := trivial\n", encoding="utf-8")
+                with mock.patch.object(fp, "get_collatz_lean_files", return_value=[ext_lean]), mock.patch.object(
+                    fp, "find_lean4_executable", return_value=None
+                ):
+                    res_ext = verify_lean4_kernel_proofs(timeout_sec=5.0, bypass_cache=False)
+                self.assertFalse(res_ext["lean_available"])
+                self.assertTrue(res_ext["static_hygiene_clean"])
+
+            # Touching a .lean file's mtime misses _LEAN4_STAT_TO_KEY and re-verifies via content digest
+            import os
+
+            pkg_dir_fp = Path(fp.__file__).resolve().parent
+            root_lean = pkg_dir_fp / "CollatzFormal.lean"
+            orig_st = root_lean.stat()
+            try:
+                os.utime(root_lean, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns + 1_000_000_000))
+                lean_bin_cur = fp.find_lean4_executable()
+                lake_bin_cur = fp.find_lake_executable()
+                assert lean_bin_cur is not None
+                touched_sig = fp._compute_lean_stat_signature(
+                    pkg_dir_fp,
+                    fp.get_collatz_lean_files(),
+                    lean_bin_cur,
+                    lake_bin_cur,
+                )
+                self.assertNotIn(touched_sig, fp._LEAN4_STAT_TO_KEY)
+                res_after_touch = verify_lean4_kernel_proofs()
+                self.assertTrue(res_after_touch["pure_kernel_verified"])
+                self.assertIn(touched_sig, fp._LEAN4_STAT_TO_KEY)
+            finally:
+                os.utime(root_lean, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+            # Adding a new .lean file in CollatzFormal/ with bypass_cache=False misses BOTH caches
+            probe_lean = pkg_dir_fp / "CollatzFormal" / "_TmpAuditCacheProbe.lean"
+            try:
+                probe_lean.write_text("theorem tmp_probe_thm : True := trivial\n", encoding="utf-8")
+                lean_bin_cur = fp.find_lean4_executable()
+                lake_bin_cur = fp.find_lake_executable()
+                assert lean_bin_cur is not None
+                probe_sig = fp._compute_lean_stat_signature(
+                    pkg_dir_fp,
+                    fp.get_collatz_lean_files(),
+                    lean_bin_cur,
+                    lake_bin_cur,
+                )
+                self.assertNotIn(probe_sig, fp._LEAN4_STAT_TO_KEY)
+                res_probe_to = verify_lean4_kernel_proofs(timeout_sec=0.001, bypass_cache=False)
+                self.assertTrue(res_probe_to["timed_out"])
+                self.assertEqual(res_probe_to["returncode"], 124)
+            finally:
+                probe_lean.unlink(missing_ok=True)
+            self.assertTrue(verify_lean4_kernel_proofs()["pure_kernel_verified"])
+
+            # Touching a .olean artifact's mtime with bypass_cache=False misses BOTH _LEAN4_STAT_TO_KEY and _LEAN4_AUDIT_CACHE
+            root_olean = pkg_dir_fp / ".lake" / "build" / "lib" / "lean" / "CollatzFormal.olean"
+            if root_olean.is_file():
+                orig_ol_st = root_olean.stat()
+                try:
+                    os.utime(
+                        root_olean,
+                        ns=(orig_ol_st.st_atime_ns, orig_ol_st.st_mtime_ns + 1_000_000_000),
+                    )
+                    lean_bin_cur = fp.find_lean4_executable()
+                    lake_bin_cur = fp.find_lake_executable()
+                    assert lean_bin_cur is not None
+                    ol_sig = fp._compute_lean_stat_signature(
+                        pkg_dir_fp,
+                        fp.get_collatz_lean_files(),
+                        lean_bin_cur,
+                        lake_bin_cur,
+                    )
+                    self.assertNotIn(ol_sig, fp._LEAN4_STAT_TO_KEY)
+                    res_ol_to = verify_lean4_kernel_proofs(timeout_sec=0.001, bypass_cache=False)
+                    self.assertTrue(res_ol_to["timed_out"])
+                    self.assertEqual(res_ol_to["returncode"], 124)
+                finally:
+                    os.utime(root_olean, ns=(orig_ol_st.st_atime_ns, orig_ol_st.st_mtime_ns))
+                self.assertTrue(verify_lean4_kernel_proofs()["pure_kernel_verified"])
 
     def test_theorem_23_minimal_counterexample_rigidity_and_sturmian_obstruction(self) -> None:
         res = verify_minimal_counterexample_rigidity_and_sturmian_obstruction(

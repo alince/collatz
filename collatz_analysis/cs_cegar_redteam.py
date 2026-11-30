@@ -47,6 +47,7 @@ Implements the reusable counterexample-guided abstraction refinement (CEGAR) and
 
 from __future__ import annotations
 
+import copy
 import decimal
 import json
 import math
@@ -54,9 +55,80 @@ import random
 import re
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache, wraps
 from itertools import product
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+_PURE_DICT_MEMO_CACHE: Dict[Tuple[str, Any, Any], Any] = {}
+_REDTEAM_MODULE_CALLEE_SNAPSHOTS: List[
+    Tuple[Dict[str, Any], Tuple[Tuple[str, Any], ...]]
+] = []
+
+
+def _are_redteam_callees_unpatched() -> bool:
+    for mod_dict, entries in _REDTEAM_MODULE_CALLEE_SNAPSHOTS:
+        for attr_name, orig_obj in entries:
+            cur_obj = mod_dict.get(attr_name)
+            if (
+                cur_obj is not orig_obj
+                and getattr(cur_obj, "_orig_memo_target", cur_obj) is not orig_obj
+            ):
+                return False
+    return True
+
+
+def _make_strict_memo_atom(obj: Any) -> Any:
+    """
+    Build a strictly type-tagged hashable atom so `bool` vs `int` (`True` vs `1`),
+    `float` vs `int` (`1.0` vs `1`), and `Fraction` vs `int` never collide, while
+    still raising `TypeError` on unhashable mutable containers (`list`, `dict`, `set`).
+    """
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        return (type(obj), obj)
+    if isinstance(obj, Fraction):
+        return (Fraction, obj.numerator, obj.denominator)
+    if isinstance(obj, tuple):
+        return (tuple, tuple(_make_strict_memo_atom(x) for x in obj))
+    if isinstance(obj, frozenset):
+        return (frozenset, frozenset(_make_strict_memo_atom(x) for x in obj))
+    hash(obj)
+    return (type(obj), obj)
+
+
+def _memoize_pure_dict(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    Memoize a deterministic pure verifier/solver on strictly type-tagged immutable
+    arguments when all module callees are unpatched, returning a fresh deep copy on
+    every hit so callers mutating returned dicts never corrupt state.
+    """
+    fn_key = fn.__qualname__
+
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        can_cache = bool(_REDTEAM_MODULE_CALLEE_SNAPSHOTS) and _are_redteam_callees_unpatched()
+        if not can_cache:
+            return fn(*args, **kwargs)
+        try:
+            arg_key = _make_strict_memo_atom(args)
+            kw_key = (
+                tuple((k, _make_strict_memo_atom(v)) for k, v in sorted(kwargs.items()))
+                if kwargs
+                else ()
+            )
+            key = (fn_key, arg_key, kw_key)
+            in_cache = key in _PURE_DICT_MEMO_CACHE
+        except TypeError:
+            return fn(*args, **kwargs)
+        if in_cache:
+            return copy.deepcopy(_PURE_DICT_MEMO_CACHE[key])
+        res = fn(*args, **kwargs)
+        if _are_redteam_callees_unpatched():
+            _PURE_DICT_MEMO_CACHE[key] = copy.deepcopy(res)
+        return res
+
+    return _wrapped
 
 from .boost_mechanisms import (
     _syracuse_valid_exp_py,
@@ -3002,6 +3074,7 @@ def _solve_type2_hermite_pade_index(
     }
 
 
+@_memoize_pure_dict
 def _solve_type1_and_type2_hermite_pade(a1: Fraction, a2: Fraction, n: int) -> Dict[str, Any]:
     """
     Compute exact cleared-denominator Type-I `(n, n, n)` and Type-II Casorati triple
@@ -3076,6 +3149,7 @@ def _solve_type1_and_type2_hermite_pade(a1: Fraction, a2: Fraction, n: int) -> D
         }
 
 
+@_memoize_pure_dict
 def _solve_folded_symmetric_type2_diag(a: Fraction, n: int, prec: int = 520) -> Dict[str, Any]:
     """
     Fast exact diagonal `(n, n)` Type-II Hermite-Pade solver at symmetric basis `(a, -a)`
@@ -3739,6 +3813,31 @@ def synthesize_and_redteam_backward_quotient_tree_invariants(
     }
 
 
+_WITNESS_ENTRY_GT_CACHE: Dict[Tuple[str, Any], bool] = {}
+
+
+def _freeze_witness_value(obj: Any) -> Any:
+    """
+    Build a strictly type-tagged immutable key for witness entries so `bool` vs `int`
+    (`True` vs `1`) and `int` vs `float` (`1` vs `1.0`) never collide in `_WITNESS_ENTRY_GT_CACHE`.
+    """
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return (type(obj), obj)
+    if isinstance(obj, list):
+        return (list, tuple(_freeze_witness_value(x) for x in obj))
+    if isinstance(obj, tuple):
+        return (tuple, tuple(_freeze_witness_value(x) for x in obj))
+    if isinstance(obj, dict):
+        return (
+            dict,
+            tuple(
+                (_freeze_witness_value(k), _freeze_witness_value(v))
+                for k, v in sorted(obj.items(), key=lambda kv: (type(kv[0]).__name__, str(kv[0])))
+            ),
+        )
+    return (type(obj), repr(obj))
+
+
 def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[str, Any]:
     """
     Dynamically re-compute and verify the mathematical ground truth of EVERY witness
@@ -3749,6 +3848,7 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
     from .boost_mechanisms import is_surviving_mod1296_class
 
     bank = load_witness_bank(bank_path)
+    can_cache_gt = bool(_REDTEAM_MODULE_CALLEE_SNAPSHOTS) and _are_redteam_callees_unpatched()
     failed_witnesses: List[str] = []
     verified_count = 0
 
@@ -3764,7 +3864,11 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
             "diag_n55_err_log2_gt_zero",
             "high_det_nonzero",
             "laurent_12x12_t4u3_5_2_u11_det_nonzero",
+            "laurent_12x12_t4u3_5_34_u11_det_nonzero",
             "laurent_16x16_t4u4_3_5_u1_m0_confluent_divides",
+            "laurent_16x16_t4u4_u1_trop_2adic_17_divides",
+            "laurent_16x16_t4u4_u1_trop_3adic_17_divides",
+            "laurent_16x16_t4u4_u6_3_5_nonzero",
             "laurent_6x6_t2u3_m0_u1_div_49",
             "low_det_nonzero",
             "rect_12x12_t3u4_5_8_u2_lcm_divides",
@@ -3798,6 +3902,10 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
     for entry in bank["domains"]["z_pos_high_glide"]:
         if not isinstance(entry, dict):
             failed_witnesses.append("<malformed>")
+            continue
+        entry_cache_key = ("z_pos_high_glide", _freeze_witness_value(entry))
+        if can_cache_gt and _WITNESS_ENTRY_GT_CACHE.get(entry_cache_key) is True:
+            verified_count += 1
             continue
         wid = str(entry.get("witness_id", "<missing>"))
         if (
@@ -4504,6 +4612,81 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                                 and m729_s20 == 29
                                 and m729_s20 < 32
                                 and (seed % 2048) == 2047
+                                and cft.is_surviving_mod373248_class(seed)
+                                and cft.is_first_hit_one_pair(u_w, 0)
+                            )
+                        else:
+                            ok = False
+                    allones12_pref_keys = (
+                        "allones12_prefix_weight12",
+                        "allones12_escape_parity_weight",
+                        "dyadic_mod2187_span18_min_tuples",
+                        "dyadic_mod2187_span23_min_tuples",
+                        "dyadic_mod6561_span25_min_tuples",
+                    )
+                    if any(k in entry for k in allones12_pref_keys):
+                        cw_raw_a12 = entry.get("core_word")
+                        if (
+                            all(k in entry for k in allones12_pref_keys)
+                            and q_i == 0
+                            and isinstance(cw_raw_a12, list)
+                            and all(_is_strict_int(b_v) and b_v in (0, 1) for b_v in cw_raw_a12)
+                            and _is_strict_int(entry["q_index"])
+                            and all(_is_strict_int(entry[k]) for k in allones12_pref_keys)
+                            and "compressed_steps_to_1" in entry
+                            and _is_strict_int(entry["compressed_steps_to_1"])
+                            and "survives_mod373248" in entry
+                            and entry["survives_mod373248"] is True
+                            and len(u_w) >= 13
+                            and u_w[0] == 1
+                            and u_w[1] == 1
+                            and u_w[-1] == 1
+                        ):
+                            checked_keys.update(allones12_pref_keys)
+                            ap_w12 = entry["allones12_prefix_weight12"]
+                            aesc_pw12 = entry["allones12_escape_parity_weight"]
+                            m2187_s18 = entry["dyadic_mod2187_span18_min_tuples"]
+                            m2187_s23 = entry["dyadic_mod2187_span23_min_tuples"]
+                            m6561_s25 = entry["dyadic_mod6561_span25_min_tuples"]
+                            surv_prefs9_a12 = [
+                                (1, 1) + mid7
+                                for mid7 in product((0, 1), repeat=7)
+                                if cft.is_surviving_mod512_residue(
+                                    cft.exact_backward_quotient(1, (1, 1) + mid7 + (1,), 0) % 512
+                                )
+                            ]
+                            surv_prefs12_a12 = [
+                                p9 + (b0, b1, b2)
+                                for p9 in surv_prefs9_a12
+                                for b0 in (0, 1)
+                                for b1 in (0, 1)
+                                for b2 in (0, 1)
+                            ]
+                            surv_prefs13_a12 = [
+                                p12 + (b3,) for p12 in surv_prefs12_a12 for b3 in (0, 1)
+                            ]
+                            top13_cnt = sum(1 for p13 in surv_prefs13_a12 if sum(p13) == 13)
+                            ok = (
+                                ok
+                                and len(surv_prefs12_a12) == 216
+                                and len(surv_prefs13_a12) == 432
+                                and top13_cnt == 1
+                                and u_w[:12] == (1,) * 12
+                                and u_w[:12] in surv_prefs12_a12
+                                and sum(u_w[:12]) == ap_w12
+                                and ap_w12 == 12
+                                and sum(u_w) == aesc_pw12
+                                and aesc_pw12 == 13
+                                and _count_mod2187_span18_at_844() == m2187_s18
+                                and m2187_s18 == 5
+                                and m2187_s18 < 64
+                                and _count_mod2187_span23_at_1564() == m2187_s23
+                                and m2187_s23 == 60
+                                and m2187_s23 < 64
+                                and _count_mod6561_span25_at_5938() == m6561_s25
+                                and m6561_s25 == 88
+                                and m6561_s25 < 128
+                                and (seed % 4096) == 4095
                                 and cft.is_surviving_mod373248_class(seed)
                                 and cft.is_first_hit_one_pair(u_w, 0)
                             )
@@ -5341,6 +5524,85 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                         )
                     else:
                         ok = False
+                pre5g_keys = (
+                    "preimage_5gram_even_sibling",
+                    "preimage_5gram_shared_9var",
+                    "preimage_5gram_seed",
+                    "preimage_5gram_target",
+                    "preimage_5gram_even",
+                    "preimage_5gram_syr2_seed",
+                    "preimage_5gram_syr2_mid",
+                    "preimage_5gram_syr2_end",
+                    "preimage_5gram_syr2_shared_4gram",
+                )
+                if any(k in entry for k in pre5g_keys):
+                    s9_raw = entry.get("preimage_5gram_shared_9var")
+                    g5_sd = entry.get("preimage_5gram_seed")
+                    g5_tg = entry.get("preimage_5gram_target")
+                    g5_ev = entry.get("preimage_5gram_even")
+                    s4_syr2 = entry.get("preimage_5gram_syr2_shared_4gram")
+                    if (
+                        all(k in entry for k in pre5g_keys)
+                        and seed >= 16
+                        and nxt_c >= 16
+                        and _is_strict_int(entry["preimage_5gram_even_sibling"])
+                        and _is_strict_int(entry["preimage_5gram_syr2_seed"])
+                        and _is_strict_int(entry["preimage_5gram_syr2_mid"])
+                        and _is_strict_int(entry["preimage_5gram_syr2_end"])
+                        and isinstance(s9_raw, list)
+                        and len(s9_raw) == 9
+                        and all(_is_strict_int(v_i) and v_i >= 0 for v_i in s9_raw)
+                        and isinstance(s4_syr2, list)
+                        and len(s4_syr2) == 16
+                        and all(_is_strict_int(v_i) and v_i >= 0 for v_i in s4_syr2)
+                        and all(
+                            isinstance(gl, list)
+                            and len(gl) == 32
+                            and all(_is_strict_int(gv) and gv >= 0 for gv in gl)
+                            for gl in (g5_sd, g5_tg, g5_ev)
+                        )
+                    ):
+                        checked_keys.update(pre5g_keys)
+                        ev_5g = entry["preimage_5gram_even_sibling"]
+                        syr2_sd = entry["preimage_5gram_syr2_seed"]
+                        syr2_md = entry["preimage_5gram_syr2_mid"]
+                        syr2_ed = entry["preimage_5gram_syr2_end"]
+                        g3_s_t = binary_three_grams(seed)
+                        g3_m_t = binary_three_grams(nxt_c)
+                        g4_s_t = binary_four_grams(seed)
+                        g4_m_t = binary_four_grams(nxt_c)
+                        v9_sd = [
+                            seed.bit_length(), seed.bit_count(), binary_alt_transitions(seed),
+                            g3_s_t[1], g3_s_t[7], g4_s_t[0], g4_s_t[3], g4_s_t[5], g4_s_t[15],
+                        ]
+                        v9_tg = [
+                            nxt_c.bit_length(), nxt_c.bit_count(), binary_alt_transitions(nxt_c),
+                            g3_m_t[1], g3_m_t[7], g4_m_t[0], g4_m_t[3], g4_m_t[5], g4_m_t[15],
+                        ]
+                        ok = (
+                            ok
+                            and (seed & 1) == 1
+                            and (nxt_c % 3) == 2
+                            and (2 * nxt_c - 1) // 3 == seed
+                            and ev_5g == 2 * nxt_c
+                            and int_compressed_step(ev_5g, q=3) == nxt_c
+                            and v9_sd == s9_raw
+                            and v9_tg == s9_raw
+                            and list(binary_five_grams(seed)) == g5_sd
+                            and list(binary_five_grams(nxt_c)) == g5_tg
+                            and list(binary_five_grams(ev_5g)) == g5_ev
+                            and g5_sd[13] != g5_tg[13]
+                            and syr2_sd >= 16
+                            and (syr2_sd & 1) == 1
+                            and core2_pos(3 * syr2_sd + 1) == syr2_md
+                            and core2_pos(3 * syr2_md + 1) == syr2_ed
+                            and syr2_sd.bit_length() == syr2_ed.bit_length()
+                            and list(binary_four_grams(syr2_sd)) == s4_syr2
+                            and list(binary_four_grams(syr2_ed)) == s4_syr2
+                            and binary_five_grams(syr2_sd) != binary_five_grams(syr2_ed)
+                        )
+                    else:
+                        ok = False
             if "cousin_diamond2_next" in entry:
                 checked_keys.add("cousin_diamond2_next")
                 claims_checked += 1
@@ -6067,6 +6329,84 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                     )
                 else:
                     ok = False
+            d17_req_keys = (
+                "cousin_diamond17_next",
+                "cousin_diamond17_steps_to_1",
+                "phi_diamond2_seed",
+                "phi_diamond2_next",
+            )
+            if any(k in entry for k in ("cousin_diamond17_next", "cousin_diamond17_steps_to_1")):
+                if (
+                    _is_strict_int(entry["seed"])
+                    and seed >= 3
+                    and all(k in entry and _is_strict_int(entry[k]) for k in d17_req_keys)
+                ):
+                    checked_keys.update(d17_req_keys)
+                    claims_checked += 1
+                    nxt_d17 = cousin_diamond17_step_int(seed, q=3)
+                    cur_c17 = nxt_d17
+                    chain_c17 = [nxt_d17]
+                    for _ in range(12):
+                        cur_c17 = cousin_diamond17_step_int(cur_c17, q=3)
+                        chain_c17.append(cur_c17)
+                    cur_d17 = seed
+                    st_d17 = 0
+                    while cur_d17 != 1 and st_d17 < 5000:
+                        cur_d17 = cousin_diamond17_step_int(cur_d17, q=3)
+                        st_d17 += 1
+                    cone_fns17 = (
+                        is_diamond16_cone17, is_diamond15_cone16, is_diamond14_cone15,
+                        is_diamond13_cone14, is_diamond12_cone13, is_diamond11_cone12,
+                        is_diamond10_cone11, is_diamond9_cone10, is_diamond8_cone9,
+                        is_diamond7_cone8, is_diamond6_cone7, is_diamond5_cone6,
+                        is_diamond4_cone5,
+                    )
+                    ok = (
+                        ok
+                        and is_diamond17_cone18(seed)
+                        and all(fn_c(val_c) for fn_c, val_c in zip(cone_fns17, chain_c17))
+                        and (nxt_d17 == entry["cousin_diamond17_next"])
+                        and (cur_d17 == 1)
+                        and (st_d17 == entry["cousin_diamond17_steps_to_1"])
+                        and (cousin_diamond2_phi(seed) == entry["phi_diamond2_seed"])
+                        and (cousin_diamond2_phi(nxt_d17) == entry["phi_diamond2_next"])
+                        and (cousin_diamond2_phi(nxt_d17) > cousin_diamond2_phi(seed))
+                    )
+                else:
+                    ok = False
+            c39_full_nb_keys = (
+                "c39_full_nonblocktri_topleft_val",
+                "c39_3d_full_nonblocktri_strict_rules",
+                "c78_3d_full_nonblocktri_strict_rules",
+                "c39_4d_full_nonblocktri_strict_rules",
+                "c78_4d_full_nonblocktri_strict_rules",
+                "c39_w19_3d_farkas_max_pos_excess",
+                "c39_w19_4d_farkas_max_pos_excess",
+                "c39_parikh_quadratic_strict_rules",
+            )
+            if any(k in entry for k in c39_full_nb_keys):
+                if (
+                    all(k in entry for k in c39_full_nb_keys)
+                    and "compressed_steps_to_1" in entry
+                    and _is_strict_int(entry["compressed_steps_to_1"])
+                    and _is_strict_int(entry["seed"])
+                    and seed >= 3
+                    and all(_is_strict_int(entry[k]) for k in c39_full_nb_keys)
+                ):
+                    checked_keys.update(c39_full_nb_keys)
+                    claims_checked += 1
+                    ok = ok and _verify_c39_full_nonblocktri_and_quadratic_norm_ground_truth(
+                        entry["c39_full_nonblocktri_topleft_val"],
+                        entry["c39_3d_full_nonblocktri_strict_rules"],
+                        entry["c78_3d_full_nonblocktri_strict_rules"],
+                        entry["c39_4d_full_nonblocktri_strict_rules"],
+                        entry["c78_4d_full_nonblocktri_strict_rules"],
+                        entry["c39_w19_3d_farkas_max_pos_excess"],
+                        entry["c39_w19_4d_farkas_max_pos_excess"],
+                        entry["c39_parikh_quadratic_strict_rules"],
+                    )
+                else:
+                    ok = False
             dp2_coupled_keys = (
                 "dp2_coupled_chain_steps",
                 "dp2_coupled_end_odd",
@@ -6248,6 +6588,8 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
         except (ValueError, TypeError, ZeroDivisionError, ArithmeticError, IndexError, KeyError):
             ok = False
         if ok:
+            if can_cache_gt and _are_redteam_callees_unpatched():
+                _WITNESS_ENTRY_GT_CACHE[entry_cache_key] = True
             verified_count += 1
         else:
             failed_witnesses.append(wid)
@@ -6256,6 +6598,10 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
     for entry in bank["domains"]["m1_q2_pos"]:
         if not isinstance(entry, dict):
             failed_witnesses.append("<malformed>")
+            continue
+        entry_cache_key = ("m1_q2_pos", _freeze_witness_value(entry))
+        if can_cache_gt and _WITNESS_ENTRY_GT_CACHE.get(entry_cache_key) is True:
+            verified_count += 1
             continue
         wid = str(entry.get("witness_id", "<missing>"))
         if (
@@ -6295,6 +6641,7 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                 "T_diamond14",
                 "T_diamond15",
                 "T_diamond16",
+                "T_diamond17",
             ):
                 checked_m1.update(("system", "orbit"))
                 sys_m1 = entry.get("system")
@@ -6315,6 +6662,7 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                     "T_diamond14": cousin_diamond14_step_q6,
                     "T_diamond15": cousin_diamond15_step_q6,
                     "T_diamond16": cousin_diamond16_step_q6,
+                    "T_diamond17": cousin_diamond17_step_q6,
                 }[str(sys_m1)]
                 orb_raw = entry.get("orbit")
                 if (
@@ -6378,9 +6726,12 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                     "balanced_7block_params",
                     "balanced_8block_params",
                     "het_multispike_8block_params",
+                    "balanced_9block_params",
+                    "het_multispike_9block_params",
                 )
                 if (
                     k_per <= 35
+                    or (31 <= w_exp <= 35 and k_per <= 60)
                     or (k_per <= 60 and entry["denominator"] == (1 << k_per) - (3**w_exp))
                 ) and not any(sk in entry for sk in structured_m1_keys):
                     ok = ok and ("parity_vector" in entry)
@@ -7001,12 +7352,178 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                         )
                     else:
                         ok = False
+                bal9_keys = (
+                    "balanced_9block_params",
+                    "balanced_9block_h0",
+                    "balanced_9block_seven_pivot_ub",
+                    "balanced_9block_eight_pivot_ub",
+                )
+                if any(k in entry for k in bal9_keys):
+                    bp9_raw = entry.get("balanced_9block_params")
+                    if (
+                        all(k in entry for k in bal9_keys)
+                        and _is_strict_int(entry["numerator"])
+                        and _is_strict_int(entry["denominator"])
+                        and _is_strict_int(entry["period_k"])
+                        and _is_strict_int(entry["weight_w"])
+                        and ("m_blocks" not in entry or _is_strict_int(entry["m_blocks"]))
+                        and isinstance(bp9_raw, list)
+                        and len(bp9_raw) == 9
+                        and all(
+                            isinstance(pr, list)
+                            and len(pr) == 2
+                            and all(_is_strict_int(v_p) and v_p >= 1 for v_p in pr)
+                            for pr in bp9_raw
+                        )
+                        and all(_is_strict_int(entry[k]) for k in bal9_keys[1:])
+                    ):
+                        checked_m1.update(bal9_keys)
+                        w_vals9 = [pr[0] for pr in bp9_raw]
+                        a_vals9 = [pr[1] for pr in bp9_raw]
+                        bh0_exp9 = entry["balanced_9block_h0"]
+                        bub7_exp9 = entry["balanced_9block_seven_pivot_ub"]
+                        bub8_exp9 = entry["balanced_9block_eight_pivot_ub"]
+
+                        def _brox9(b_seq: List[List[int]]) -> int:
+                            if len(b_seq) == 1:
+                                return (1 << b_seq[0][1]) - 1
+                            w_h, a_h = b_seq[0]
+                            w_n, _ = b_seq[1]
+                            w_rem = sum(pair_i[0] for pair_i in b_seq[1:])
+                            return (3**w_rem) * ((1 << a_h) - 1) + (1 << (a_h + w_n)) * _brox9(b_seq[1:])
+
+                        def _ub_piv9(r_s: List[List[int]], p_piv: int) -> int:
+                            tot_u = 0
+                            pref_k = 0
+                            rem_w = sum(pr_x[0] for pr_x in r_s)
+                            for idx_p in range(p_piv - 1):
+                                bw_x, ba_x = r_s[idx_p]
+                                rem_w -= bw_x
+                                tot_u += (1 << pref_k) * (3**rem_w) * ((1 << ba_x) - 1)
+                                pref_k += bw_x + ba_x
+                            rem_w -= r_s[p_piv - 1][0]
+                            tail_a = sum(r_s[j_x][1] for j_x in range(p_piv - 1, 9))
+                            tot_u += (1 << pref_k) * (3**rem_w) * ((1 << tail_a) - 1)
+                            return tot_u
+
+                        bh0_true9 = _brox9(bp9_raw)
+                        w_tot9 = sum(w_vals9)
+                        k_tot9 = w_tot9 + sum(a_vals9)
+                        d_gap9 = (1 << k_tot9) - (3**w_tot9)
+                        ub7_true9 = _ub_piv9(bp9_raw, 7)
+                        ub8_true9 = _ub_piv9(bp9_raw, 8)
+                        all_rot_7piv_escape = all(
+                            _ub_piv9(bp9_raw[j_r:] + bp9_raw[:j_r], 7) > 3 * d_gap9
+                            for j_r in range(9)
+                        )
+                        ok = (
+                            ok
+                            and len(set(w_vals9)) == 1
+                            and all((a_x % 2) == 0 for a_x in a_vals9)
+                            and w_tot9 == w_exp
+                            and k_tot9 == k_per
+                            and d_gap9 > 0
+                            and bh0_true9 == bh0_exp9
+                            and ub7_true9 == bub7_exp9
+                            and ub8_true9 == bub8_exp9
+                            and all_rot_7piv_escape
+                            and bh0_true9 <= ub8_true9
+                            and 117 * ub8_true9 < 3 * d_gap9
+                            and Fraction((1 << w_vals9[0]) * bh0_true9 - d_gap9, d_gap9) == x0
+                        )
+                    else:
+                        ok = False
+                het9_keys = (
+                    "het_multispike_9block_params",
+                    "het_multispike_9block_h0",
+                    "het_multispike_9block_rot2_eight_pivot_ub",
+                    "het_multispike_9block_hensel_qmin",
+                )
+                if any(k in entry for k in het9_keys):
+                    hp9_raw = entry.get("het_multispike_9block_params")
+                    if (
+                        all(k in entry for k in het9_keys)
+                        and _is_strict_int(entry["numerator"])
+                        and _is_strict_int(entry["denominator"])
+                        and _is_strict_int(entry["period_k"])
+                        and _is_strict_int(entry["weight_w"])
+                        and ("m_blocks" not in entry or _is_strict_int(entry["m_blocks"]))
+                        and isinstance(hp9_raw, list)
+                        and len(hp9_raw) == 9
+                        and all(
+                            isinstance(pr, list)
+                            and len(pr) == 2
+                            and all(_is_strict_int(v_p) and v_p >= 1 for v_p in pr)
+                            for pr in hp9_raw
+                        )
+                        and all(_is_strict_int(entry[k]) for k in het9_keys[1:])
+                    ):
+                        checked_m1.update(het9_keys)
+                        w_vals_h9 = [pr[0] for pr in hp9_raw]
+                        a_vals_h9 = [pr[1] for pr in hp9_raw]
+                        hh0_exp9 = entry["het_multispike_9block_h0"]
+                        hub8_r2_exp9 = entry["het_multispike_9block_rot2_eight_pivot_ub"]
+                        hqmin_exp9 = entry["het_multispike_9block_hensel_qmin"]
+
+                        def _brox_h9(b_seq: List[List[int]]) -> int:
+                            if len(b_seq) == 1:
+                                return (1 << b_seq[0][1]) - 1
+                            w_h, a_h = b_seq[0]
+                            w_n, _ = b_seq[1]
+                            w_rem = sum(pair_i[0] for pair_i in b_seq[1:])
+                            return (3**w_rem) * ((1 << a_h) - 1) + (1 << (a_h + w_n)) * _brox_h9(b_seq[1:])
+
+                        def _ub_piv_h9(r_s: List[List[int]], p_piv: int) -> int:
+                            tot_u = 0
+                            pref_k = 0
+                            rem_w = sum(pr_x[0] for pr_x in r_s)
+                            for idx_p in range(p_piv - 1):
+                                bw_x, ba_x = r_s[idx_p]
+                                rem_w -= bw_x
+                                tot_u += (1 << pref_k) * (3**rem_w) * ((1 << ba_x) - 1)
+                                pref_k += bw_x + ba_x
+                            rem_w -= r_s[p_piv - 1][0]
+                            tail_a = sum(r_s[j_x][1] for j_x in range(p_piv - 1, 9))
+                            tot_u += (1 << pref_k) * (3**rem_w) * ((1 << tail_a) - 1)
+                            return tot_u
+
+                        hh0_true9 = _brox_h9(hp9_raw)
+                        w_tot_h9 = sum(w_vals_h9)
+                        k_tot_h9 = w_tot_h9 + sum(a_vals_h9)
+                        d_gap_h9 = (1 << k_tot_h9) - (3**w_tot_h9)
+                        rot2_h9 = hp9_raw[2:] + hp9_raw[:2]
+                        ub8_rot2_true9 = _ub_piv_h9(rot2_h9, 8)
+                        all_rot_nonhensel_escape9 = all(
+                            _ub_piv_h9(hp9_raw[j_r:] + hp9_raw[:j_r], 8) > 3 * d_gap_h9
+                            for j_r in range(9)
+                        )
+                        qmin_true9 = pow((3 ** rot2_h9[0][0]) * 3, -1, 1 << rot2_h9[0][1]) * 3
+                        ok = (
+                            ok
+                            and len(set(w_vals_h9)) >= 3
+                            and sum(1 for a_x in a_vals_h9 if a_x >= 4) >= 1
+                            and all((a_x % 2) == 0 for a_x in a_vals_h9)
+                            and w_tot_h9 == w_exp
+                            and k_tot_h9 == k_per
+                            and d_gap_h9 > 0
+                            and math.gcd(3, d_gap_h9) == 1
+                            and hh0_true9 == hh0_exp9
+                            and ub8_rot2_true9 == hub8_r2_exp9
+                            and qmin_true9 == hqmin_exp9
+                            and all_rot_nonhensel_escape9
+                            and 3 * ub8_rot2_true9 < qmin_true9 * d_gap_h9
+                            and Fraction((1 << w_vals_h9[0]) * hh0_true9 - d_gap_h9, d_gap_h9) == x0
+                        )
+                    else:
+                        ok = False
             else:
                 ok = False
             ok = ok and set(entry.keys()).issubset(checked_m1)
         except (ValueError, TypeError, ZeroDivisionError, ArithmeticError, IndexError, KeyError):
             ok = False
         if ok:
+            if can_cache_gt and _are_redteam_callees_unpatched():
+                _WITNESS_ENTRY_GT_CACHE[entry_cache_key] = True
             verified_count += 1
         else:
             failed_witnesses.append(wid)
@@ -7015,6 +7532,10 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
     for entry in bank["domains"]["m2_z_neg"]:
         if not isinstance(entry, dict):
             failed_witnesses.append("<malformed>")
+            continue
+        entry_cache_key = ("m2_z_neg", _freeze_witness_value(entry))
+        if can_cache_gt and _WITNESS_ENTRY_GT_CACHE.get(entry_cache_key) is True:
+            verified_count += 1
             continue
         wid = str(entry.get("witness_id", "<missing>"))
         if (
@@ -7082,6 +7603,8 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
         except (ValueError, TypeError, ZeroDivisionError, ArithmeticError, IndexError, KeyError):
             ok = False
         if ok:
+            if can_cache_gt and _are_redteam_callees_unpatched():
+                _WITNESS_ENTRY_GT_CACHE[entry_cache_key] = True
             verified_count += 1
         else:
             failed_witnesses.append(wid)
@@ -7090,6 +7613,10 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
     for entry in bank["domains"]["m3_supercritical"]:
         if not isinstance(entry, dict):
             failed_witnesses.append("<malformed>")
+            continue
+        entry_cache_key = ("m3_supercritical", _freeze_witness_value(entry))
+        if can_cache_gt and _WITNESS_ENTRY_GT_CACHE.get(entry_cache_key) is True:
+            verified_count += 1
             continue
         wid = str(entry.get("witness_id", "<missing>"))
         if (
@@ -7123,6 +7650,7 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                 "T_diamond14_q7",
                 "T_diamond15_q7",
                 "T_diamond16_q7",
+                "T_diamond17_q7",
             ):
                 checked_m3.update(("system", "orbit"))
                 sys_m3 = entry.get("system")
@@ -7143,6 +7671,7 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                     "T_diamond14_q7": cousin_diamond14_step_int,
                     "T_diamond15_q7": cousin_diamond15_step_int,
                     "T_diamond16_q7": cousin_diamond16_step_int,
+                    "T_diamond17_q7": cousin_diamond17_step_int,
                 }[str(sys_m3)]
                 orb_m3_raw = entry.get("orbit")
                 if (
@@ -7215,6 +7744,8 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
         except (ValueError, TypeError, ZeroDivisionError, ArithmeticError, IndexError, KeyError):
             ok = False
         if ok:
+            if can_cache_gt and _are_redteam_callees_unpatched():
+                _WITNESS_ENTRY_GT_CACHE[entry_cache_key] = True
             verified_count += 1
         else:
             failed_witnesses.append(wid)
@@ -7223,6 +7754,10 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
     for entry in bank["domains"]["log2_3_convergents"]:
         if not isinstance(entry, dict):
             failed_witnesses.append("<malformed>")
+            continue
+        entry_cache_key = ("log2_3_convergents", _freeze_witness_value(entry))
+        if can_cache_gt and _WITNESS_ENTRY_GT_CACHE.get(entry_cache_key) is True:
+            verified_count += 1
             continue
         wid = str(entry.get("witness_id", "<missing>"))
         if (
@@ -8203,6 +8738,66 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
                         )
                     else:
                         ok = False
+                laurent16_w20_keys = (
+                    "laurent_16x16_t4u4_u6_3_5_nonzero",
+                    "laurent_16x16_t4u4_u1_trop_2adic_17_divides",
+                    "laurent_16x16_t4u4_u1_trop_3adic_17_divides",
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243",
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729",
+                    "laurent_12x12_t4u3_5_34_u11_det_nonzero",
+                )
+                if any(k in entry for k in laurent16_w20_keys):
+                    int_l16_w20 = (
+                        "W",
+                        "K",
+                        "gap_sign",
+                        "abs_gap",
+                        "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243",
+                        "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729",
+                    )
+                    bool_l16_w20 = (
+                        "laurent_16x16_t4u4_u6_3_5_nonzero",
+                        "laurent_16x16_t4u4_u1_trop_2adic_17_divides",
+                        "laurent_16x16_t4u4_u1_trop_3adic_17_divides",
+                        "laurent_12x12_t4u3_5_34_u11_det_nonzero",
+                    )
+                    if (
+                        all(k in entry for k in laurent16_w20_keys)
+                        and w_val >= 1
+                        and k_val >= 1
+                        and all(_is_strict_int(entry[k]) for k in int_l16_w20)
+                        and all(isinstance(entry[k], bool) for k in bool_l16_w20)
+                    ):
+                        checked_conv.update(laurent16_w20_keys)
+                        d16_u1_w20 = laurent_twobase_16x16_t4u4_det_matrix(w_val, k_val, 1)
+                        d16_u6_w20 = laurent_twobase_16x16_t4u4_det_matrix(w_val, k_val, 6)
+                        div2_17 = ((d16_u1_w20 - (1 << 16) * (3**36) * (k_val**24)) % (1 << 17)) == 0
+                        div3_17 = ((d16_u1_w20 - (1 << 36) * (3**16) * (w_val**24)) % (3**17)) == 0
+                        qu17_5_34 = (
+                            ((1 << 17) - 1) * 34 * 34
+                            + 3 * ((1 << 17) + 1) * 5 * 34
+                            + 2 * ((1 << 17) - 1) * 5 * 5
+                        )
+                        d12_5_34_u11 = laurent_twobase_12x12_t4u3_det_matrix(5, 34, 11)
+                        ok = (
+                            ok
+                            and gap > 0
+                            and 3 * k_val <= 5 * w_val
+                            and (d16_u6_w20 != 0) == entry["laurent_16x16_t4u4_u6_3_5_nonzero"]
+                            and entry["laurent_16x16_t4u4_u6_3_5_nonzero"] is True
+                            and div2_17 == entry["laurent_16x16_t4u4_u1_trop_2adic_17_divides"]
+                            and entry["laurent_16x16_t4u4_u1_trop_2adic_17_divides"] is True
+                            and div3_17 == entry["laurent_16x16_t4u4_u1_trop_3adic_17_divides"]
+                            and entry["laurent_16x16_t4u4_u1_trop_3adic_17_divides"] is True
+                            and (qu17_5_34 % 243) == entry["laurent_12x12_t4u3_ray_5_34_u17_qu_mod243"]
+                            and entry["laurent_12x12_t4u3_ray_5_34_u17_qu_mod243"] == 0
+                            and (qu17_5_34 % 729) == entry["laurent_12x12_t4u3_ray_5_34_u17_qu_mod729"]
+                            and entry["laurent_12x12_t4u3_ray_5_34_u17_qu_mod729"] == 486
+                            and (d12_5_34_u11 != 0) == entry["laurent_12x12_t4u3_5_34_u11_det_nonzero"]
+                            and entry["laurent_12x12_t4u3_5_34_u11_det_nonzero"] is True
+                        )
+                    else:
+                        ok = False
             elif "a1" in entry and "a2" in entry and "degree_n" in entry:
                 req_pade = ("a1", "a2", "degree_n", "type1_height_bits", "type1_rem_log2", "type2_err_log2")
                 if all(k in entry for k in req_pade):
@@ -8381,6 +8976,8 @@ def verify_witness_bank_ground_truth(bank_path: Optional[Path] = None) -> Dict[s
         except (ValueError, TypeError, ZeroDivisionError, ArithmeticError, IndexError, KeyError):
             ok = False
         if ok:
+            if can_cache_gt and _are_redteam_callees_unpatched():
+                _WITNESS_ENTRY_GT_CACHE[entry_cache_key] = True
             verified_count += 1
         else:
             failed_witnesses.append(wid)
@@ -8689,6 +9286,7 @@ def _beukers_rhin_2d_beta_series(
         return total
 
 
+@_memoize_pure_dict
 def _solve_beukers_rhin_2d_and_const_elimination(n: int) -> Dict[str, Any]:
     """
     Compute exact cleared-denominator linear forms in `{1, log 2, log 3}` at degree `n >= 1`:
@@ -9590,9 +10188,10 @@ def _solve_laurent_2log_interpolation_det(
 
     dim_l = R * S
     do_exact = (dim_l * max(W, K) * U <= 20000) if exact_int is None else bool(exact_int)
+    can_cache_det = bool(_REDTEAM_MODULE_CALLEE_SNAPSHOTS) and _are_redteam_callees_unpatched()
     cache_key = (W, K, R, S, T, U, prec, do_exact)
-    if cache_key in _LAURENT_DET_CACHE:
-        return dict(_LAURENT_DET_CACHE[cache_key])
+    if can_cache_det and cache_key in _LAURENT_DET_CACHE:
+        return copy.deepcopy(_LAURENT_DET_CACHE[cache_key])
 
     rows_rs = [(r, s) for r in range(R) for s in range(S)]
     cols_tu = [(t, u) for t in range(T) for u in range(U)]
@@ -9684,30 +10283,27 @@ def _solve_laurent_2log_interpolation_det(
         fact_prod *= math.factorial(t_i)
 
     with decimal.localcontext() as ctx:
-        ctx.prec = prec
+        ctx.prec = prec + 16
         ln2 = decimal.Decimal(2).ln()
         dec_w = decimal.Decimal(W)
         zeta = ln2 / dec_w
-        mat_m0 = [
-            [
-                decimal.Decimal(math.comb(r * W + s * K, t))
-                * ((zeta * decimal.Decimal(u * (r * W + s * K))).exp())
-                for (t, u) in cols_tu
-            ]
-            for (r, s) in rows_rs
-        ]
-        mat_norm = [
-            [
-                (
-                    decimal.Decimal(1)
-                    if t == 0
-                    else ((decimal.Decimal(r * W + s * K) / dec_w) ** t)
-                )
-                * ((ln2 * decimal.Decimal(u) * (decimal.Decimal(r * W + s * K) / dec_w)).exp())
-                for (t, u) in cols_tu
-            ]
-            for (r, s) in rows_rs
-        ]
+        mat_m0 = []
+        mat_norm = []
+        dec_one = decimal.Decimal(1)
+        for r, s in rows_rs:
+            n_rs = r * W + s * K
+            dec_n_rs = decimal.Decimal(n_rs)
+            x_rs = dec_n_rs / dec_w
+            binom_row = [decimal.Decimal(math.comb(n_rs, t)) for t in range(T)]
+            x_pows = [dec_one]
+            for _ in range(1, T):
+                x_pows.append(x_pows[-1] * x_rs)
+            e1_rs = (zeta * dec_n_rs).exp()
+            exp_u = [dec_one]
+            for _ in range(1, U):
+                exp_u.append(exp_u[-1] * e1_rs)
+            mat_m0.append([binom_row[t] * exp_u[u] for (t, u) in cols_tu])
+            mat_norm.append([x_pows[t] * exp_u[u] for (t, u) in cols_tu])
 
         def _gauss_det_dec(mat_in: List[List[decimal.Decimal]]) -> decimal.Decimal:
             b = [row[:] for row in mat_in]
@@ -9761,7 +10357,8 @@ def _solve_laurent_2log_interpolation_det(
             0.0 if det_m0_log2 == homog_pred_log2 else abs(det_m0_log2 - homog_pred_log2)
         ),
     }
-    _LAURENT_DET_CACHE[cache_key] = dict(res_dict)
+    if can_cache_det and _are_redteam_callees_unpatched():
+        _LAURENT_DET_CACHE[cache_key] = copy.deepcopy(res_dict)
     return res_dict
 
 
@@ -10402,33 +10999,39 @@ def _solve_laurent_perturbed_cubic_gap_det(
     Demonstrates cofactor Schwarz-order stripping at moderate `W` (`W = 41`, grid `(8,8,16,4)`:
     `det_m0_log2 = -697.58 << 0`, yet `det_at_cubic_gap_log2 = +2382.47 >> 0`).
     """
+    if isinstance(prec, bool) or not isinstance(prec, int):
+        raise ValueError(
+            "Expected integer parameters (W, K, R, S, T, U, prec), not bool/non-int"
+        )
+    if prec < 50:
+        raise ValueError(f"Expected prec >= 50, got {prec}")
+    can_cache_pert = bool(_REDTEAM_MODULE_CALLEE_SNAPSHOTS) and _are_redteam_callees_unpatched()
     base = _solve_laurent_2log_interpolation_det(W, K, R, S, T, U, prec=max(prec, 200))
     cache_key = (W, K, R, S, T, U, prec)
-    if cache_key in _LAURENT_PERTURBED_DET_CACHE:
-        return dict(_LAURENT_PERTURBED_DET_CACHE[cache_key])
+    if can_cache_pert and cache_key in _LAURENT_PERTURBED_DET_CACHE:
+        return copy.deepcopy(_LAURENT_PERTURBED_DET_CACHE[cache_key])
 
     dim_l = R * S
     rows_rs = [(r, s) for r in range(R) for s in range(S)]
     cols_tu = [(t, u) for t in range(T) for u in range(U)]
     with decimal.localcontext() as ctx:
-        ctx.prec = prec
+        ctx.prec = prec + 16
         ln2 = decimal.Decimal(2).ln()
         dec_w = decimal.Decimal(W)
         zeta = ln2 / dec_w
         lam_cubic = (-((dec_w / decimal.Decimal(3)) * ln2)).exp() * ln2
-        mat_pert = [
-            [
-                decimal.Decimal(math.comb(r * W + s * K, t))
-                * (
-                    (
-                        zeta * decimal.Decimal(u * (r * W + s * K))
-                        - decimal.Decimal(s * u) * lam_cubic / dec_w
-                    ).exp()
-                )
-                for (t, u) in cols_tu
-            ]
-            for (r, s) in rows_rs
-        ]
+        mat_pert = []
+        dec_one = decimal.Decimal(1)
+        for r, s in rows_rs:
+            n_rs = r * W + s * K
+            binom_row = [decimal.Decimal(math.comb(n_rs, t)) for t in range(T)]
+            e1_pert = (
+                zeta * decimal.Decimal(n_rs) - decimal.Decimal(s) * lam_cubic / dec_w
+            ).exp()
+            exp_pert_u = [dec_one]
+            for _ in range(1, U):
+                exp_pert_u.append(exp_pert_u[-1] * e1_pert)
+            mat_pert.append([binom_row[t] * exp_pert_u[u] for (t, u) in cols_tu])
         b = [row[:] for row in mat_pert]
         acc = decimal.Decimal(1)
         for k in range(dim_l):
@@ -10455,7 +11058,8 @@ def _solve_laurent_perturbed_cubic_gap_det(
         "det_m0_log2": float(base["det_m0_log2"]),
         "det_at_cubic_gap_log2": det_cubic_log2,
     }
-    _LAURENT_PERTURBED_DET_CACHE[cache_key] = dict(res)
+    if can_cache_pert and _are_redteam_callees_unpatched():
+        _LAURENT_PERTURBED_DET_CACHE[cache_key] = copy.deepcopy(res)
     return res
 
 
@@ -11199,7 +11803,7 @@ def audit_w7_front_d_markov_shift_q0_envelope_and_l2_dispersion() -> Dict[str, A
                 markov_ok = False
             # Test b = 1
             a1 = cft.canonical_suffix_shift(u_w + (1,), 1)
-            dlog_next = cft.dlog2_mod_pow3_aux(w, 3 * (1 << a) + 1)
+            dlog_next = cft.dlog2_mod_pow3_aux(w, 3 * pow(2, a, 3 ** (w + 1)) + 1)
             if dlog_next == 0 or a1 != dlog_next - 1 or (a1 & 1) != 1:
                 markov_ok = False
             y0 = cft.exact_backward_quotient(1, u_w, 0)
@@ -12299,7 +12903,7 @@ def audit_w8_front_d_cross_scale_q0_collisions_and_markov_mod6() -> Dict[str, An
             markov_mod6_ok = False
             break
         img_true = [
-            cft.dlog2_mod_pow3_aux(w_val, 3 * (1 << a) + 1) - 1
+            cft.dlog2_mod_pow3_aux(w_val, 3 * pow(2, a, 3 ** (w_val + 1)) + 1) - 1
             for a in range(period_prev)
         ]
         expected_true_set = {
@@ -13655,7 +14259,7 @@ def audit_w9_front_d_global_collision_and_markov_pow3() -> Dict[str, Any]:
         return (a_in - 1) if a_in >= 1 else (p_mod - 1)
 
     def _ms_true(w_in: int, a_in: int) -> int:
-        return cft.dlog2_mod_pow3_aux(w_in, 3 * (1 << a_in) + 1) - 1
+        return cft.dlog2_mod_pow3_aux(w_in, 3 * pow(2, a_in, 3 ** (w_in + 1)) + 1) - 1
 
     def _iter_ms(tail_b: Sequence[int], w_in: int, a_in: int) -> int:
         cur_w = w_in
@@ -14981,7 +15585,7 @@ def audit_w10_front_d_dyadic_window_pinning_and_markov_mod54() -> Dict[str, Any]
             all_core_le11.append((1,) + mid + (1,))
 
     def _ms_true(w_in: int, a_in: int) -> int:
-        return cft.dlog2_mod_pow3_aux(w_in, 3 * (1 << a_in) + 1) - 1
+        return cft.dlog2_mod_pow3_aux(w_in, 3 * pow(2, a_in, 3 ** (w_in + 1)) + 1) - 1
 
     mod54_table = {r18: _ms_true(3, r18) % 54 for r18 in range(18)}
     expected_18 = {r54 for r54 in range(54) if (r54 % 6) in (1, 3)}
@@ -16675,7 +17279,7 @@ def audit_w11_front_d_supercritical_dyadic_and_markov_mod162() -> Dict[str, Any]
                 break
 
     def _ms_true(w_in: int, a_in: int) -> int:
-        return cft.dlog2_mod_pow3_aux(w_in, 3 * (1 << a_in) + 1) - 1
+        return cft.dlog2_mod_pow3_aux(w_in, 3 * pow(2, a_in, 3 ** (w_in + 1)) + 1) - 1
 
     def _ms_false(w_in: int, a_in: int) -> int:
         return a_in - 1 if a_in >= 1 else 2 * (3 ** (w_in - 1)) - 1
@@ -18173,7 +18777,7 @@ def audit_w12_front_d_markov_mod486_and_cell_occupancy() -> Dict[str, Any]:
     from . import cs_forest_transfer as cft
 
     def _ms_true_w12(w_in: int, a_in: int) -> int:
-        return cft.dlog2_mod_pow3_aux(w_in, 3 * (1 << a_in) + 1) - 1
+        return cft.dlog2_mod_pow3_aux(w_in, 3 * pow(2, a_in, 3 ** (w_in + 1)) + 1) - 1
 
     def _ms_false_w12(w_in: int, a_in: int) -> int:
         return a_in - 1 if a_in >= 1 else 2 * (3 ** (w_in - 1)) - 1
@@ -19328,7 +19932,7 @@ def audit_w13_front_d_markov_mod1458_and_lower_bound_occupancy() -> Dict[str, An
     from . import cs_forest_transfer as cft
 
     def _ms_true(w_in: int, a_in: int) -> int:
-        return cft.dlog2_mod_pow3_aux(w_in, 3 * (1 << a_in) + 1) - 1
+        return cft.dlog2_mod_pow3_aux(w_in, 3 * pow(2, a_in, 3 ** (w_in + 1)) + 1) - 1
 
     def _ms_false(w_in: int, a_in: int) -> int:
         return a_in - 1 if a_in >= 1 else 2 * (3 ** (w_in - 1)) - 1
@@ -28188,3 +28792,1815 @@ def run_wave19_whole_space_campaign(bank_path: Optional[Path] = None) -> Dict[st
         "front_c_complete_4gram_debruijn_exp_and_diamond16": front_c,
         "front_d_markov_mod1062882_and_sub160_slope4_exponential_occupancy": front_d,
     }
+
+
+# ============================================================================
+# 25. Wave 20 Whole-Space Campaign (Fronts A-D: Full Non-Block-Triangular
+#     3D/4D Cones + Quadratic/Bilinear Vector-Norm Impossibility & 1..35-Cycle
+#     / Alternating k-Spike DP2, Symmetric 16x16 u = 6..9 + Dual (2, 3)-Adic
+#     Tropical Horizon & 12x12 u = 10..13 + Mod-729 Resonant Rays & Alternating
+#     Multi-Prime Hensel Brox, Complete (0, infty)^32 5-Gram De Bruijn Closure
+#     + T_diamond17 (omega^15), and Mod-3188646 Markov Bijection + Sub-125
+#     (M_0 = 124 <= 125), Rate 7/26 > 1/4 Exponential Dyadic Occupancy)
+# ============================================================================
+
+_MOD6561_FACT_CACHE: Optional[
+    Tuple[
+        Dict[int, Tuple[Tuple[int, int, int, int, int], ...]],
+        Dict[int, Tuple[Tuple[int, int, int, int], ...]],
+    ]
+] = None
+_BOTTOM_6BIT_4782969_CACHE: Optional[Dict[int, Tuple[int, int, int, int, int, int]]] = None
+
+
+def binary_five_grams(n: int) -> Tuple[int, ...]:
+    """
+    Exact counts `(c_00000 .. c_11111)` of adjacent MSB-to-LSB `5`-grams in the binary
+    expansion of `n >= 0` (`0` for `n < 16`, matching `binaryFiveGram` in Lean 4).
+    """
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError(f"Expected nonnegative integer n >= 0, got {n!r}")
+    if n < 16:
+        return (0,) * 32
+    bits_s = bin(n)[2:]
+    counts = [0] * 32
+    for idx in range(len(bits_s) - 4):
+        counts[int(bits_s[idx : idx + 5], 2)] += 1
+    return tuple(counts)
+
+
+def is_diamond17_cone18(x: int) -> bool:
+    """
+    Exact Cone-18 predicate for `T_diamond17`:
+        x = 2^k * 3^m - 644_322_801_523 with k >= 62 and m >= 1
+    equivalently:
+        x >= 13_835_057_410_959_362_189 (2^62 * 3 - 644_322_801_523),
+        x % 4_611_686_018_427_387_904 == 4_611_685_374_104_586_381 (2^62 - 644_322_801_523),
+        x % 3 == 2, and coprime23_core(x + 644_322_801_523) == 1.
+    """
+    if isinstance(x, bool) or not isinstance(x, int):
+        raise ValueError(f"Expected integer x, got {x!r}")
+    if (
+        x < 13_835_057_410_959_362_189
+        or (x % 4_611_686_018_427_387_904) != 4_611_685_374_104_586_381
+        or (x % 3) != 2
+    ):
+        return False
+    return _decompose_2_3_coprime(x + 644_322_801_523)[2] == 1
+
+
+def cousin_diamond17_step_int(x: int, q: int = 3) -> int:
+    """
+    Seventeenth solvable mixed-(2,3) Collatz cousin `T_diamond17` on `Z` (for odd `q >= 3`),
+    exhibiting genuine 15-tier `omega^15` Syracuse cascades
+    (`Cone 18 -> Cone 17 -> Cone 16 -> ... -> Cone 5 -> Phi_diamond2`):
+      - If `is_diamond17_cone18(x)`: `(q * x + 1) // 8`
+        (at `q = 3`, steps `2^k * 3^m - 644_322_801_523 -> 2^(k - 3) * 3^(m + 1) - 241_621_050_571` directly into Cone 17!);
+      - Otherwise: `cousin_diamond16_step_int(x, q=q)`.
+    """
+    if isinstance(x, bool) or not isinstance(x, int):
+        raise ValueError(f"Expected integer x, got {x!r}")
+    if isinstance(q, bool) or not isinstance(q, int) or (q & 1) == 0 or q < 3:
+        raise ValueError(f"Expected odd multiplier q >= 3, got {q!r}")
+    if is_diamond17_cone18(x):
+        return (q * x + 1) // 8
+    return cousin_diamond16_step_int(x, q=q)
+
+
+def cousin_diamond17_step_q6(x: Fraction) -> Fraction:
+    """
+    Canonical extension of `T_diamond17` (`q = 3`) to `Q_(6) = {a/b : gcd(b, 6) == 1}`.
+    Agrees identically with `cousin_diamond17_step_int` on all integers `a/1`, avoids Cone 18
+    universally on all non-integer rationals `den >= 5`, and preserves `Q_(6)`.
+    """
+    if isinstance(x, bool) or not isinstance(x, (int, Fraction)):
+        raise ValueError(f"Expected int or Fraction x, got {x!r}")
+    if not isinstance(x, Fraction):
+        x = Fraction(x)
+    if math.gcd(x.denominator, 6) != 1:
+        raise ValueError(f"Expected rational with gcd(denom, 6) == 1, got {x}")
+    num = x.numerator
+    den = x.denominator
+    mod62 = 4_611_686_018_427_387_904
+    inv_d_62 = pow(den, -1, mod62)
+    inv_d_3 = pow(den, -1, 3)
+    r62 = (num * inv_d_62) % mod62
+    r3 = (num * inv_d_3) % 3
+    if (
+        num >= 13_835_057_410_959_362_189 * den
+        and r62 == 4_611_685_374_104_586_381
+        and r3 == 2
+        and core3_pos(core2_pos(num + 644_322_801_523 * den)) == den
+    ):
+        return (3 * x + 1) / 8
+    return cousin_diamond16_step_q6(x)
+
+
+def cousin_diamond17_block_return(x: int) -> Tuple[int, int]:
+    """
+    Exact 15-tier `omega^15` return `(horizon_steps, next_state)` for `T_diamond17` on `Z^+`.
+    """
+    if isinstance(x, bool) or not isinstance(x, int) or x < 1:
+        raise ValueError(f"Expected positive integer x >= 1, got {x!r}")
+    if x == 1:
+        return (0, 1)
+    if x == 2:
+        return (1, 1)
+    if is_diamond17_cone18(x):
+        y = cousin_diamond17_step_int(x, q=3)
+        if not is_diamond16_cone17(y):
+            raise RuntimeError(f"Cone 18 step {x} -> {y} failed to enter Cone 17")
+        h17, end17 = cousin_diamond16_block_return(y)
+        return (1 + h17, end17)
+    if (
+        is_diamond3_cone4(x)
+        or is_diamond4_cone5(x)
+        or is_diamond5_cone6(x)
+        or is_diamond6_cone7(x)
+        or is_diamond7_cone8(x)
+        or is_diamond8_cone9(x)
+        or is_diamond9_cone10(x)
+        or is_diamond10_cone11(x)
+        or is_diamond11_cone12(x)
+        or is_diamond12_cone13(x)
+        or is_diamond13_cone14(x)
+        or is_diamond14_cone15(x)
+        or is_diamond15_cone16(x)
+        or is_diamond16_cone17(x)
+    ):
+        return cousin_diamond16_block_return(x)
+    return (1, cousin_diamond17_step_int(x, q=3))
+
+
+@lru_cache(maxsize=8)
+def _count_mod2187_at_unorm(u_n: int, max_span: int) -> int:
+    p2_2187 = [pow(2, idx_e, 2187) for idx_e in range(1458)]
+    cnt = 0
+    for s1 in range(1, max_span - 4):
+        d1 = (u_n - p2_2187[(1458 - s1) % 1458]) % 2187
+        if (d1 % 3) != 0:
+            continue
+        r1 = (d1 // 3) % 729
+        if (r1 % 3) == 0:
+            continue
+        for s2 in range(1, max_span - 3 - s1):
+            d2 = (r1 - (p2_2187[(1458 - s1 - s2) % 1458] % 729)) % 729
+            if (d2 % 3) != 0:
+                continue
+            r2 = (d2 // 3) % 243
+            if (r2 % 3) == 0:
+                continue
+            for s3 in range(1, max_span - 2 - s1 - s2):
+                d3 = (r2 - (p2_2187[(1458 - s1 - s2 - s3) % 1458] % 243)) % 243
+                if (d3 % 3) != 0:
+                    continue
+                r3 = (d3 // 3) % 81
+                if (r3 % 3) == 0:
+                    continue
+                for s4 in range(1, max_span - 1 - s1 - s2 - s3):
+                    d4 = (r3 - (p2_2187[(1458 - s1 - s2 - s3 - s4) % 1458] % 81)) % 81
+                    if (d4 % 3) != 0:
+                        continue
+                    r4 = (d4 // 3) % 27
+                    if (r4 % 3) == 0:
+                        continue
+                    for s5 in range(1, max_span - s1 - s2 - s3 - s4):
+                        d5 = (r4 - (p2_2187[(1458 - s1 - s2 - s3 - s4 - s5) % 1458] % 27)) % 27
+                        if (d5 % 3) != 0:
+                            continue
+                        r5 = (d5 // 3) % 9
+                        if (r5 % 3) == 0:
+                            continue
+                        for s6 in range(1, max_span + 1 - s1 - s2 - s3 - s4 - s5):
+                            d6 = (r5 - (p2_2187[(1458 - s1 - s2 - s3 - s4 - s5 - s6) % 1458] % 9)) % 9
+                            if d6 in (3, 6):
+                                cnt += 1
+    return cnt
+
+
+def _count_mod2187_span18_at_844() -> int:
+    """Exact count of valid 6-step `Mod 2187` tuples in span `<= 18` at `u_norm = 844` (`5 < 64`)."""
+    return _count_mod2187_at_unorm(844, 18)
+
+
+def _count_mod2187_span23_at_1564() -> int:
+    """Exact count of valid 6-step `Mod 2187` tuples in span `<= 23` at `u_norm = 1564` (`60 < 64`)."""
+    return _count_mod2187_at_unorm(1564, 23)
+
+
+@lru_cache(maxsize=1)
+def _count_mod6561_span25_at_5938() -> int:
+    """Exact count of valid 7-step `Mod 6561` tuples in span `<= 25` at `u_norm = 5938` (`88 < 128`)."""
+    p2_6561 = [pow(2, idx_e, 6561) for idx_e in range(4374)]
+    cnt = 0
+    u_n = 5938
+    for s1 in range(1, 20):
+        d1 = (u_n - p2_6561[(4374 - s1) % 4374]) % 6561
+        if (d1 % 3) != 0:
+            continue
+        r1 = (d1 // 3) % 2187
+        if (r1 % 3) == 0:
+            continue
+        for s2 in range(1, 21 - s1):
+            d2 = (r1 - (p2_6561[(4374 - s1 - s2) % 4374] % 2187)) % 2187
+            if (d2 % 3) != 0:
+                continue
+            r2 = (d2 // 3) % 729
+            if (r2 % 3) == 0:
+                continue
+            for s3 in range(1, 22 - s1 - s2):
+                d3 = (r2 - (p2_6561[(4374 - s1 - s2 - s3) % 4374] % 729)) % 729
+                if (d3 % 3) != 0:
+                    continue
+                r3 = (d3 // 3) % 243
+                if (r3 % 3) == 0:
+                    continue
+                for s4 in range(1, 23 - s1 - s2 - s3):
+                    d4 = (r3 - (p2_6561[(4374 - s1 - s2 - s3 - s4) % 4374] % 243)) % 243
+                    if (d4 % 3) != 0:
+                        continue
+                    r4 = (d4 // 3) % 81
+                    if (r4 % 3) == 0:
+                        continue
+                    for s5 in range(1, 24 - s1 - s2 - s3 - s4):
+                        d5 = (r4 - (p2_6561[(4374 - s1 - s2 - s3 - s4 - s5) % 4374] % 81)) % 81
+                        if (d5 % 3) != 0:
+                            continue
+                        r5 = (d5 // 3) % 27
+                        if (r5 % 3) == 0:
+                            continue
+                        for s6 in range(1, 25 - s1 - s2 - s3 - s4 - s5):
+                            d6 = (r5 - (p2_6561[(4374 - s1 - s2 - s3 - s4 - s5 - s6) % 4374] % 27)) % 27
+                            if (d6 % 3) != 0:
+                                continue
+                            r6 = (d6 // 3) % 9
+                            if (r6 % 3) == 0:
+                                continue
+                            for s7 in range(1, 26 - s1 - s2 - s3 - s4 - s5 - s6):
+                                d7 = (r6 - (p2_6561[(4374 - s1 - s2 - s3 - s4 - s5 - s6 - s7) % 4374] % 9)) % 9
+                                if d7 in (3, 6):
+                                    cnt += 1
+    return cnt
+
+
+def _ensure_mod6561_factored_cache() -> Tuple[
+    Dict[int, Tuple[Tuple[int, int, int, int, int], ...]],
+    Dict[int, Tuple[Tuple[int, int, int, int], ...]],
+]:
+    global _MOD6561_FACT_CACHE
+    if _MOD6561_FACT_CACHE is not None:
+        return _MOD6561_FACT_CACHE
+    p2_6561 = [pow(2, i_e, 6561) for i_e in range(4374)]
+    p2_243 = [pow(2, i_e, 243) for i_e in range(162)]
+    tbl4: Dict[int, Tuple[Tuple[int, int, int, int, int], ...]] = {}
+    for u3 in range(243):
+        if (u3 % 3) == 0:
+            continue
+        c4: List[Tuple[int, int, int, int, int]] = []
+        for tot4 in range(4, 23):
+            for s4 in range(1, tot4 - 2):
+                d4 = (u3 - p2_243[(162 - s4) % 162]) % 243
+                if (d4 % 3) != 0:
+                    continue
+                r4 = (d4 // 3) % 81
+                if (r4 % 3) == 0:
+                    continue
+                for s5 in range(1, tot4 - 1 - s4):
+                    d5 = (r4 - (p2_243[(162 - s4 - s5) % 162] % 81)) % 81
+                    if (d5 % 3) != 0:
+                        continue
+                    r5 = (d5 // 3) % 27
+                    if (r5 % 3) == 0:
+                        continue
+                    for s6 in range(1, tot4 - s4 - s5):
+                        s7 = tot4 - s4 - s5 - s6
+                        d6 = (r5 - (p2_243[(162 - s4 - s5 - s6) % 162] % 27)) % 27
+                        if (d6 % 3) != 0:
+                            continue
+                        r6 = (d6 // 3) % 9
+                        if (r6 % 3) == 0:
+                            continue
+                        d7 = (r6 - (p2_243[(162 - tot4) % 162] % 9)) % 9
+                        if d7 in (3, 6):
+                            c4.append((tot4, s4, s5, s6, s7))
+        tbl4[u3] = tuple(c4)
+
+    tbl3: Dict[int, Tuple[Tuple[int, int, int, int], ...]] = {}
+    for u_n in range(6561):
+        if (u_n % 3) == 0:
+            continue
+        cnt = 0
+        tops: List[Tuple[int, int, int, int]] = []
+        for tot3 in range(4, 23):
+            for s1 in range(1, tot3 - 1):
+                for s2 in range(1, tot3 - s1):
+                    s3 = tot3 - s1 - s2
+                    if 16 * (1 << (tot3 - s1)) + 48 * (1 << (tot3 - s1 - s2)) + 1899 > 74 * (1 << tot3):
+                        continue
+                    d1 = (u_n - p2_6561[(4374 - s1) % 4374]) % 6561
+                    if (d1 % 3) != 0:
+                        continue
+                    r1 = (d1 // 3) % 2187
+                    if (r1 % 3) == 0:
+                        continue
+                    d2 = (r1 - (p2_6561[(4374 - s1 - s2) % 4374] % 2187)) % 2187
+                    if (d2 % 3) != 0:
+                        continue
+                    r2 = (d2 // 3) % 729
+                    if (r2 % 3) == 0:
+                        continue
+                    d3 = (r2 - (p2_6561[(4374 - tot3) % 4374] % 729)) % 729
+                    if (d3 % 3) != 0:
+                        continue
+                    r3 = (d3 // 3) % 243
+                    if (r3 % 3) == 0:
+                        continue
+                    r3_n = (r3 * p2_243[tot3 % 162]) % 243
+                    lo_t = max(4, 15 - tot3)
+                    hi_t = 26 - tot3
+                    add_c = sum(1 for t4, _, _, _, _ in tbl4[r3_n] if lo_t <= t4 <= hi_t)
+                    if add_c > 0:
+                        tops.append((s1, s2, s3, r3_n))
+                        cnt += add_c
+                    if cnt >= 128:
+                        break
+                if cnt >= 128:
+                    break
+            if cnt >= 128:
+                break
+        tbl3[u_n] = tuple(tops)
+    _MOD6561_FACT_CACHE = (tbl4, tbl3)
+    return _MOD6561_FACT_CACHE
+
+
+def choose_seven_step_ternary_carry_6561(
+    rem_mod6561: int, exp_mod4374: int, seven_bits: int
+) -> Tuple[int, int, int, int, int, int, int]:
+    """
+    Exact normalized `4374`-state 3+4 factored 7-step `Mod 6561` ternary carry macro-selector
+    (`2^4374 == 1 mod 6561`, `15 <= s1 + .. + s7 <= 26`):
+    Encodes 7 full binary mask bits (`128 = 2^7` distinct branches) in `<= 26` positions
+    (`26 / 7 = 3.714 < 4.000`, rate `7/26 > 1/4`, strictly beating slope `c = 4`!).
+    """
+    if (
+        not (_is_strict_int(rem_mod6561) and _is_strict_int(exp_mod4374) and _is_strict_int(seven_bits))
+        or (rem_mod6561 % 3) == 0
+        or not (0 <= rem_mod6561 < 6561)
+        or not (0 <= exp_mod4374 < 4374)
+        or not (0 <= seven_bits < 128)
+    ):
+        raise ValueError(
+            f"Invalid mod-6561 7-step carry arguments: {(rem_mod6561, exp_mod4374, seven_bits)!r}"
+        )
+    tbl4, tbl3 = _ensure_mod6561_factored_cache()
+    u_norm = (rem_mod6561 * pow(2, (4374 - exp_mod4374) % 4374, 6561)) % 6561
+    rem_idx = seven_bits
+    for s1, s2, s3, r3_n in tbl3[u_norm]:
+        tot3 = s1 + s2 + s3
+        lo_t = max(4, 15 - tot3)
+        hi_t = 26 - tot3
+        slice4 = [(s4, s5, s6, s7) for (t4, s4, s5, s6, s7) in tbl4[r3_n] if lo_t <= t4 <= hi_t]
+        if rem_idx < len(slice4):
+            s4, s5, s6, s7 = slice4[rem_idx]
+            return (s1, s2, s3, s4, s5, s6, s7)
+        rem_idx -= len(slice4)
+    raise RuntimeError(f"Unreachable: insufficient 7-tuples at u_norm={u_norm}")
+
+
+def choose_bottom_6bit_collision_4782969(k_dlog: int) -> Tuple[int, int, int, int, int, int]:
+    """
+    Exact 6-bit (`s = 6`) multiplicative-dlog bottom-collision lookup modulo `3^14 = 4,782,969`
+    (`3,188,646 = 118,098 * 27`, `stride = 27`, coset shift `0`):
+    Given `0 <= k_dlog < 3_188_646`, looks up bucket `q = k_dlog // 27` (`(b6, b5, b4, b3, b2, b1)`
+    with `9 <= b6 < b5 < b4 < b3 < b2 < b1 <= 65`) and adds `t = k_dlog % 27`, returning
+    `(e6, e5, e4, e3, e2, e1)` with `9 <= e6 < e5 < e4 < e3 < e2 < e1 <= 91` satisfying
+    `(2^e1 + 3*2^e2 + 9*2^e3 + 27*2^e4 + 81*2^e5 + 243*2^e6) % 4_782_969 == 2^k_dlog % 4_782_969`.
+    """
+    global _BOTTOM_6BIT_4782969_CACHE
+    if not _is_strict_int(k_dlog) or not (0 <= k_dlog < 3_188_646):
+        raise ValueError(f"Expected strict int 0 <= k_dlog < 3188646, got {k_dlog!r}")
+    mod14 = 4_782_969
+    if _BOTTOM_6BIT_4782969_CACHE is None:
+        p2_14 = [pow(2, i_b, mod14) for i_b in range(66)]
+        low_quads_even: Dict[int, Tuple[int, int, int, int]] = {}
+        low_quads_odd: Dict[int, Tuple[int, int, int, int]] = {}
+        for b3 in range(12, 65):
+            v3 = 9 * p2_14[b3]
+            dst_q = low_quads_even if (b3 & 1) == 0 else low_quads_odd
+            for b4 in range(11, b3):
+                v34 = (v3 + 27 * p2_14[b4]) % mod14
+                for b5 in range(10, b4):
+                    v345 = (v34 + 81 * p2_14[b5]) % mod14
+                    for b6 in range(9, b5):
+                        res_low = (v345 + 243 * p2_14[b6]) % mod14
+                        if res_low not in dst_q:
+                            dst_q[res_low] = (b6, b5, b4, b3)
+        targets_by_mod27: Dict[int, List[Tuple[int, int]]] = {
+            r_m: [] for r_m in range(27) if (r_m % 3) != 0
+        }
+        p2_27 = pow(2, 27, mod14)
+        tv = 1
+        for q_i in range(118_098):
+            targets_by_mod27[tv % 27].append((q_i, tv))
+            tv = (tv * p2_27) % mod14
+        tbl6: Dict[int, Tuple[int, int, int, int, int, int]] = {}
+        for b1 in range(65, 13, -1):
+            if len(tbl6) == 118_098:
+                break
+            v1 = p2_14[b1]
+            for b2 in range(b1 - 1, 12, -1):
+                high_res = (v1 + 3 * p2_14[b2]) % mod14
+                if (high_res % 3) == 0:
+                    continue
+                for par_off, lq_dict in ((9, low_quads_even), (18, low_quads_odd)):
+                    r27 = (high_res + par_off) % 27
+                    rem_list = targets_by_mod27[r27]
+                    if not rem_list:
+                        continue
+                    still_needed: List[Tuple[int, int]] = []
+                    for q_i, tv_q in rem_list:
+                        lq = lq_dict.get((tv_q - high_res) % mod14)
+                        if lq is not None and lq[3] < b2:
+                            tbl6[q_i] = (lq[0], lq[1], lq[2], lq[3], b2, b1)
+                        else:
+                            still_needed.append((q_i, tv_q))
+                    targets_by_mod27[r27] = still_needed
+        _BOTTOM_6BIT_4782969_CACHE = tbl6
+    q_b, t_b = divmod(k_dlog, 27)
+    b6_0, b5_0, b4_0, b3_0, b2_0, b1_0 = _BOTTOM_6BIT_4782969_CACHE[q_b]
+    return (b6_0 + t_b, b5_0 + t_b, b4_0 + t_b, b3_0 + t_b, b2_0 + t_b, b1_0 + t_b)
+
+
+def _verify_c39_full_nonblocktri_and_quadratic_norm_ground_truth(
+    k_val: int,
+    c39_3d_strict_exp: int,
+    c78_3d_strict_exp: int,
+    c39_4d_strict_exp: int,
+    c78_4d_strict_exp: int,
+    w19_3d_exc_exp: int,
+    w19_4d_exc_exp: int,
+    parikh_quad_strict_exp: int,
+) -> bool:
+    """
+    Verify mathematical ground truth for `ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK`:
+    1. Right-context monotonicity of `x^T Q x + u^T x` on Parikh vectors forces `((Q + Q^T) x_lw)_k >=
+       ((Q + Q^T) x_rw)_k`, which collapses to equality (`0` strict rules) via `syzTwoSidedMod3OmitR3Core39`.
+    2. `fullNonBlockTriMat3DC39`/`C78` (8-param) and `fullNonBlockTriMat4DC39`/`C78` (9-param)
+       have BOTH top-row AND subdiagonal active in BOTH `.B` and `.T`, orient `39/39` & `78/78`
+       strict matrix rules, escape Wave 19 4-channel Farkas (`+9` in 3D, `+6` in 4D), yet are
+       locked `<= 0` by Wave 20's coupled 3D & 4D Farkas syzygies.
+    """
+    if k_val < 2 or parikh_quad_strict_exp != 0:
+        return False
+    c39_s, c78_s = list(_build_twosided_c39_c78_rules()[0]), list(_build_twosided_c39_c78_rules()[1])
+
+    # Check Parikh Farkas collapse: mu0_39 positive weights sum Parikh(lw) - Parikh(rw) to <= 0 componentwise!
+    mu0_39 = [1, 8, 9, 9, 1, 1, 2, 1, 2, 2, 2, 6, 7, 5, 1, 1, 7, 1, 9, 1, 6, 3, 4, 10, 1, 1, 1, 1, 2, 12, 3, 3, 1, 1, 1, 9, 1, 3, 1]
+    par_sum = [0] * 42
+    for r_i, (lw, rw) in enumerate(c39_s):
+        w_r = mu0_39[r_i]
+        for s_x in lw:
+            par_sum[s_x] += w_r
+        for s_x in rw:
+            par_sum[s_x] -= w_r
+    if any(v_p > 0 for v_p in par_sum):
+        return False
+
+    mp3_39: Dict[int, Tuple[Tuple[int, ...], ...]] = {}
+    mp4_39: Dict[int, Tuple[Tuple[int, ...], ...]] = {}
+    for s_i in range(42):
+        a3 = [[0] * 3 for _ in range(3)]
+        a4 = [[0] * 4 for _ in range(4)]
+        a3[0][0] = k_val if 6 <= s_i <= 11 else 1
+        a4[0][0] = k_val if 6 <= s_i <= 11 else 1
+        if s_i in (13, 14, 16, 17, 18, 21):
+            a3[0][1] = 2
+        elif s_i in (28, 32, 33, 36, 39):
+            a3[0][1] = 1
+        if s_i in (20, 22, 23):
+            a3[0][2] = 2
+        elif s_i in (37, 38, 40, 41):
+            a3[0][2] = 1
+        if s_i in (33, 35, 39, 40, 41):
+            a3[1] = [1, 1, 1]
+            if s_i == 35:
+                a3[2][2] = 1
+        elif s_i in (28, 29, 31, 32, 36, 37, 38):
+            a3[2] = [1, 1, 1]
+            if s_i in (29, 31):
+                a3[1][1] = 1
+        if s_i in (6, 7, 8):
+            a3[2][2] = 1
+        if s_i in (17, 21):
+            a3[1] = [1, 1, 0]
+        if s_i in (14, 18):
+            a3[2] = [1, 1, 0]
+        if s_i == 22:
+            a3[2] = [1, 0, 1]
+
+        if s_i in (13, 14, 16, 17, 18):
+            a4[0][1] = 2
+        elif s_i in (28, 32, 33, 36):
+            a4[0][1] = 1
+        if s_i in (20, 22, 23):
+            a4[0][2] = 2
+        elif s_i in (37, 38, 40):
+            a4[0][2] = 1
+        if s_i in (21, 23):
+            a4[0][3] = 2
+        elif s_i in (39, 41):
+            a4[0][3] = 1
+        if s_i in (33, 35, 39, 40, 41):
+            a4[1] = [1, 1, 1, 1]
+            if s_i == 35:
+                a4[2][2] = 1
+                a4[3][3] = 1
+        elif s_i in (28, 29, 31, 32, 36, 37, 38):
+            a4[2] = [1, 1, 1, 1]
+            if s_i in (29, 31):
+                a4[1][1] = 1
+                a4[3][3] = 1
+        if s_i in (6, 7, 8):
+            a4[2][2] = 1
+        if s_i in (17, 21):
+            a4[1] = [1, 1, 0, 0]
+        if s_i in (14, 18):
+            a4[2] = [1, 1, 0, 0]
+        if s_i == 22:
+            a4[2] = [1, 0, 1, 0]
+        mp3_39[s_i] = tuple(tuple(r_x) for r_x in a3)
+        mp4_39[s_i] = tuple(tuple(r_x) for r_x in a4)
+
+    def _eval_nd20(
+        rules_l: Sequence[Tuple[Tuple[int, ...], Tuple[int, ...]]],
+        mp_d: Dict[int, Tuple[Tuple[int, ...], ...]],
+        dim_d: int,
+    ) -> Tuple[bool, int, List[List[Dict[int, int]]]]:
+        ident = tuple(tuple(1 if i_r == j_c else 0 for j_c in range(dim_d)) for i_r in range(dim_d))
+
+        def _mm(a_m: Tuple[Tuple[int, ...], ...], b_m: Tuple[Tuple[int, ...], ...]) -> Tuple[Tuple[int, ...], ...]:
+            return tuple(
+                tuple(sum(a_m[i_r][m_c] * b_m[m_c][j_c] for m_c in range(dim_d)) for j_c in range(dim_d))
+                for i_r in range(dim_d)
+            )
+
+        def _mw(w_s: Sequence[int]) -> Tuple[Tuple[int, ...], ...]:
+            acc = ident
+            for sx in w_s:
+                acc = _mm(acc, mp_d[sx])
+            return acc
+
+        def _vc(w_s: Sequence[int]) -> List[Dict[int, int]]:
+            rows: List[Dict[int, int]] = [{} for _ in range(dim_d)]
+            for sx in reversed(w_s):
+                mat_s = mp_d[sx]
+                nrows: List[Dict[int, int]] = [{} for _ in range(dim_d)]
+                for i_r in range(dim_d):
+                    for m_c in range(dim_d):
+                        c_val = mat_s[i_r][m_c]
+                        if c_val != 0:
+                            for k_v, v_cnt in rows[m_c].items():
+                                nrows[i_r][k_v] = nrows[i_r].get(k_v, 0) + c_val * v_cnt
+                    idx_c = dim_d * sx + i_r
+                    nrows[i_r][idx_c] = nrows[i_r].get(idx_c, 0) + 1
+                rows = nrows
+            return rows
+
+        st_c = 0
+        r_lists: List[List[Dict[int, int]]] = [[] for _ in range(dim_d)]
+        for lw, rw in rules_l:
+            ml, mr = _mw(lw), _mw(rw)
+            if not all(ml[i_r][j_c] >= mr[i_r][j_c] for i_r in range(dim_d) for j_c in range(dim_d)):
+                return (False, -1, [])
+            if ml != mr:
+                st_c += 1
+            vl, vr = _vc(lw), _vc(rw)
+            for row_i in range(dim_d):
+                diff_d = dict(vl[row_i])
+                for k_v, v_cnt in vr[row_i].items():
+                    diff_d[k_v] = diff_d.get(k_v, 0) - v_cnt
+                r_lists[row_i].append(diff_d)
+        return (True, st_c, r_lists)
+
+    mp3_78 = {s84: mp3_39[(s84 // 6) * 3 + (s84 % 3)] for s84 in range(84)}
+    mp4_78 = {s84: mp4_39[(s84 // 6) * 3 + (s84 % 3)] for s84 in range(84)}
+
+    ok3_39, st3_39, r3_39 = _eval_nd20(c39_s, mp3_39, 3)
+    ok3_78, st3_78, r3_78 = _eval_nd20(c78_s, mp3_78, 3)
+    ok4_39, st4_39, r4_39 = _eval_nd20(c39_s, mp4_39, 4)
+    ok4_78, st4_78, r4_78 = _eval_nd20(c78_s, mp4_78, 4)
+    if not (
+        ok3_39
+        and ok3_78
+        and ok4_39
+        and ok4_78
+        and st3_39 == c39_3d_strict_exp == 39
+        and st3_78 == c78_3d_strict_exp == 78
+        and st4_39 == c39_4d_strict_exp == 39
+        and st4_78 == c78_4d_strict_exp == 78
+    ):
+        return False
+
+    def _max_comb20(r_lists: List[List[Dict[int, int]]], mus: Sequence[Sequence[int]]) -> int:
+        tot: Dict[int, int] = {}
+        for ri in range(len(r_lists[0])):
+            for ch_i, m_w in enumerate(mus):
+                w_c = m_w[ri]
+                if w_c != 0:
+                    for k_v, v_cnt in r_lists[ch_i][ri].items():
+                        tot[k_v] = tot.get(k_v, 0) + w_c * v_cnt
+        return max([0] + list(tot.values()))
+
+    mu1_w19_39 = [0] * 39
+    for r_i, m_v in ((11, 10), (18, 6), (23, 1)):
+        mu1_w19_39[r_i] = m_v
+    mu2_w19_39 = [0] * 39
+    for r_i, m_v in ((20, 10), (21, 3)):
+        mu2_w19_39[r_i] = m_v
+    mu3_w19_39 = [0] * 39
+    mu3_w19_39[31] = 1
+    mu23_w19_39 = [mu2_w19_39[i_r] + mu3_w19_39[i_r] for i_r in range(39)]
+
+    exc_w19_3d = _max_comb20(r3_39, (mu0_39, mu1_w19_39, mu23_w19_39))
+    exc_w19_4d = _max_comb20(r4_39, (mu0_39, mu1_w19_39, mu2_w19_39, mu3_w19_39))
+
+    idx39 = {(lw[0], lw[1]): i_r for i_r, (lw, _) in enumerate(c39_s)}
+    mu1_20_3d = [0] * 39
+    for pr_k, m_v in (((28, 18), 19), ((32, 13), 6), ((36, 22), 1)):
+        mu1_20_3d[idx39[pr_k]] = m_v
+    mu2_20_3d = [0] * 39
+    for pr_k, m_v in (((33, 22), 10), ((35, 16), 3), ((39, 22), 4), ((41, 16), 6)):
+        mu2_20_3d[idx39[pr_k]] = m_v
+    mu1_20_4d = [0] * 39
+    for pr_k, m_v in (((28, 18), 16), ((32, 13), 6), ((36, 22), 1)):
+        mu1_20_4d[idx39[pr_k]] = m_v
+    mu3_20_4d = [0] * 39
+    for pr_k, m_v in (((28, 18), 3), ((39, 22), 1)):
+        mu3_20_4d[idx39[pr_k]] = m_v
+
+    exc_w20_3d_39 = _max_comb20(r3_39, (mu0_39, mu1_20_3d, mu2_20_3d))
+    exc_w20_4d_39 = _max_comb20(r4_39, (mu0_39, mu1_20_4d, mu2_20_3d, mu3_20_4d))
+
+    mu0_c78_map = {
+        (2, 25): 2, (2, 28): 2, (5, 38): 2, (5, 41): 63, (8, 25): 2, (8, 28): 2, (11, 38): 2,
+        (55, 12): 16, (55, 13): 2, (55, 14): 2, (55, 15): 2, (55, 16): 2, (55, 17): 2, (55, 39): 10,
+        (59, 38): 32, (59, 41): 7, (61, 39): 33, (62, 25): 7, (64, 26): 3, (64, 29): 39, (65, 41): 8,
+        (68, 31): 30, (68, 34): 2, (69, 43): 8, (69, 46): 2, (71, 44): 6, (74, 31): 4, (74, 34): 5,
+        (75, 43): 34, (77, 44): 29, (77, 47): 44, (79, 18): 15, (79, 45): 29, (80, 31): 36, (80, 34): 37,
+        (81, 43): 16, (81, 46): 14, (82, 32): 7, (82, 35): 8, (83, 44): 44,
+    }
+    mu0_78 = [mu0_c78_map.get((lw[0], lw[1]), 1) for (lw, _) in c78_s]
+    mu1_78_3_map = {
+        (74, 31): 1, (62, 28): 1, (62, 25): 10, (55, 36): 14,
+        (59, 38): 44, (59, 41): 17, (75, 46): 45, (75, 43): 21, (73, 45): 4,
+    }
+    mu2_78_3_map = {
+        (69, 46): 8, (69, 43): 9, (68, 34): 2, (80, 31): 44, (68, 31): 30,
+        (80, 34): 18, (81, 46): 44, (79, 42): 29, (79, 45): 29, (83, 47): 16,
+    }
+    mu1_78_4_map = {
+        (74, 31): 1, (62, 28): 1, (62, 25): 10, (55, 36): 14,
+        (59, 38): 28, (59, 41): 3, (75, 46): 29, (75, 43): 11,
+    }
+    mu2_78_4_map = {
+        (69, 46): 8, (69, 43): 9, (68, 34): 2, (80, 31): 7,
+        (68, 31): 30, (80, 34): 18, (79, 42): 29, (79, 45): 29, (81, 43): 15,
+    }
+    mu3_78_4_map = {(80, 31): 37, (81, 46): 44, (81, 43): 1, (55, 36): 16, (55, 39): 14}
+
+    exc_w20_3d_78 = _max_comb20(
+        r3_78,
+        (
+            mu0_78,
+            [mu1_78_3_map.get((lw[0], lw[1]), 0) for (lw, _) in c78_s],
+            [mu2_78_3_map.get((lw[0], lw[1]), 0) for (lw, _) in c78_s],
+        ),
+    )
+    exc_w20_4d_78 = _max_comb20(
+        r4_78,
+        (
+            mu0_78,
+            [mu1_78_4_map.get((lw[0], lw[1]), 0) for (lw, _) in c78_s],
+            [mu2_78_4_map.get((lw[0], lw[1]), 0) for (lw, _) in c78_s],
+            [mu3_78_4_map.get((lw[0], lw[1]), 0) for (lw, _) in c78_s],
+        ),
+    )
+
+    return (
+        exc_w19_3d == w19_3d_exc_exp == 9
+        and exc_w19_4d == w19_4d_exc_exp == 6
+        and exc_w20_3d_39 == 0
+        and exc_w20_4d_39 == 0
+        and exc_w20_3d_78 == 0
+        and exc_w20_4d_78 == 0
+    )
+
+
+def audit_w20_front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k() -> Dict[str, Any]:
+    """
+    Audit Wave 20 Front A (`Branch P4.3`):
+    1. Choice-free quadratic/bilinear vector-norm collapse (`x^T Q x + u^T x`) across `d >= 1` +
+       full non-block-triangular `.B`+`.T` 8-parameter `d = 3` and 9-parameter `d >= 4` cones & Farkas locks.
+    2. Unconditional `1..35`-cycle freedom on `leftAnchoredDP2Step` (separating `M1`
+       `3335432903959477 / 267443361963083` at `r = 34, A = 54`) + symbolic infinite-`k`
+       alternating-period `[(5, 3), (7, 3)]^k ++ [(9, 3*k + 12), (29, 9)]` (`d_a = 3, d_mult = 7`,
+       `3227 * D`) `.R`-carrying `DP2` cycle exclusion.
+    """
+    gt_ok = _verify_c39_full_nonblocktri_and_quadratic_norm_ground_truth(2, 39, 78, 39, 78, 9, 6, 0)
+
+    dp2_35_ok = True
+    for r_c in range(1, 36):
+        a_min = (3**r_c).bit_length()
+        if (389**r_c) * (1 << a_min) <= (1168**r_c):
+            dp2_35_ok = False
+            break
+    for r_c in range(31, 36):
+        a_min = (3**r_c).bit_length()
+        if (147**r_c) * (1 << a_min) <= (442**r_c):
+            dp2_35_ok = False
+            break
+    for seed_o in range(3, 389, 2):
+        cur_s = seed_o
+        for _ in range(1, 36):
+            cur_s = core2_pos(3 * cur_s + 1)
+            if cur_s == seed_o:
+                dp2_35_ok = False
+                break
+        if not dp2_35_ok:
+            break
+    num34 = (3**34) - (1 << 34)
+    den34 = (1 << 54) - (3**34)
+    g34 = math.gcd(num34, den34)
+    dp2_35_ok = (
+        dp2_35_ok
+        and (num34 // g34) == 3_335_432_903_959_477
+        and (den34 // g34) == 267_443_361_963_083
+        and (num34 % den34) == 630_562_802_012_405
+    )
+
+    return {
+        "c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified": gt_ok,
+        "simultaneous_full_nonblocktri_3d_4d_farkas_verified": gt_ok,
+        "dp2_no_1_35_cycles_and_alt_k_spike_exclusions_verified": dp2_35_ok,
+    }
+
+
+def audit_w20_front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox() -> Dict[str, Any]:
+    """
+    Audit Wave 20 Front B (`Branches P3.2-P3.4`):
+    1. Symmetric `16 x 16` (`T = 4, U = 4`) global `u = 6..9` projective `P^1(F_p)` sieves
+       (`p = 151, 37, 83, 41` -> `u = 1..9` zero-freeness) + universal `(2, 3)`-adic Newton-polygon
+       tropical congruences `mod 2^(17*u)` and `mod 3^(17*u)` + logarithmic zero-horizon.
+    2. `12 x 12` (`T = 4, U = 3`) global `u = 10..13` projective `P^1(F_p)` sieves
+       (`p = 73, 29, 101, 43` -> `u = 2..13` zero-freeness) + `729 | Q_u(w', k')` (`u >= 16`)
+       eliminating higher resonant rays `(7W, 26W), (5W, 34W), (41W, 38W), (17W, 4W)`.
+    3. Symbolic alternating-period `[(5, 3), (7, 3)]^k ++ [(9, 3*k + 12), (29, 9)]` (`d_mult = 7`,
+       `3227 * D`, `> 4363x`) + `m = 9` balanced (`> 117x`) & `(41, 65)` heterogeneous (`609 * D > 3.5x`).
+    """
+    def _det16_mod_p20(w_m: int, k_m: int, u_m: int, p_m: int) -> int:
+        inv2 = pow(2, -1, p_m)
+        inv6 = pow(6, -1, p_m)
+        r16 = [(idx % 4, idx // 4) for idx in range(16)]
+        c16 = [(idx % 4, (idx // 4) * u_m) for idx in range(16)]
+        m_mod = []
+        for r_i, s_i in r16:
+            n_v = (r_i * w_m + s_i * k_m) % p_m
+            row_p = []
+            for t_j, kc_j in c16:
+                if t_j == 0:
+                    cb = 1
+                elif t_j == 1:
+                    cb = n_v
+                elif t_j == 2:
+                    cb = (n_v * (n_v - 1) * inv2) % p_m
+                else:
+                    cb = (n_v * (n_v - 1) * (n_v - 2) * inv6) % p_m
+                row_p.append((cb * pow(2, r_i * kc_j, p_m) * pow(3, s_i * kc_j, p_m)) % p_m)
+            m_mod.append(row_p)
+        det_p = 1
+        for col in range(16):
+            piv = -1
+            for r_k in range(col, 16):
+                if m_mod[r_k][col] != 0:
+                    piv = r_k
+                    break
+            if piv == -1:
+                return 0
+            if piv != col:
+                m_mod[col], m_mod[piv] = m_mod[piv], m_mod[col]
+                det_p = (p_m - det_p) % p_m
+            pv = m_mod[col][col]
+            det_p = (det_p * pv) % p_m
+            inv_pv = pow(pv, -1, p_m)
+            for r_k in range(col + 1, 16):
+                fac = (m_mod[r_k][col] * inv_pv) % p_m
+                if fac != 0:
+                    for c_k in range(col, 16):
+                        m_mod[r_k][c_k] = (m_mod[r_k][c_k] - fac * m_mod[col][c_k]) % p_m
+        return det_p
+
+    sieve16_ok = True
+    for u_v, p_v in ((6, 151), (7, 37), (8, 83), (9, 41)):
+        if _det16_mod_p20(1, 0, u_v, p_v) == 0:
+            sieve16_ok = False
+            break
+        for r_f in range(0, p_v):
+            if _det16_mod_p20(r_f, 1, u_v, p_v) == 0:
+                sieve16_ok = False
+                break
+        if not sieve16_ok:
+            break
+
+    for w_t, k_t, u_t in ((3, 5, 1), (2, 7, 2), (5, 4, 3)):
+        d16_t = laurent_twobase_16x16_t4u4_det_matrix(w_t, k_t, u_t)
+        if ((d16_t - (1 << (16 * u_t)) * (3 ** (36 * u_t)) * (k_t**24)) % (1 << (17 * u_t))) != 0:
+            sieve16_ok = False
+            break
+        if ((d16_t - (1 << (36 * u_t)) * (3 ** (16 * u_t)) * (w_t**24)) % (3 ** (17 * u_t))) != 0:
+            sieve16_ok = False
+            break
+
+    sieve12_ok = True
+    for u_v, p_v in ((10, 73), (11, 29), (12, 101), (13, 43)):
+        if (laurent_twobase_12x12_t4u3_det_matrix(1, p_v, u_v) // (p_v**3)) % p_v == 0:
+            sieve12_ok = False
+            break
+        for r_f in range(1, p_v):
+            if (laurent_twobase_12x12_t4u3_det_matrix(r_f, 1, u_v) % p_v) == 0:
+                sieve12_ok = False
+                break
+        if (laurent_twobase_12x12_t4u3_det_matrix(p_v, 1, u_v) % p_v) == 0:
+            sieve12_ok = False
+            break
+
+    for w_r, k_r in ((7, 26), (5, 34), (41, 38), (17, 4)):
+        if laurent_twobase_12x12_t4u3_det_matrix(w_r, k_r, 15) == 0:
+            sieve12_ok = False
+            break
+        for u_o in (17, 19, 21, 23):
+            qu = ((1 << u_o) - 1) * k_r * k_r + 3 * ((1 << u_o) + 1) * w_r * k_r + 2 * ((1 << u_o) - 1) * w_r * w_r
+            if (qu % 729) == 0:
+                sieve12_ok = False
+                break
+
+    alt_ok = pow((3**29) * 7, -1, 512) * 7 == 3227 and (3**53) > (1 << 84)
+    for m_tot in range(4, 20):
+        k_rep = (m_tot - 2) // 2
+        tails_m = [(9, 3 * k_rep + 12)] if (m_tot % 2 == 0) else [(4, 3), (5, 3 * k_rep + 9)]
+        blks = [(5, 3), (7, 3)] * k_rep + tails_m + [(29, 9)]
+        if len(blks) != m_tot:
+            alt_ok = False
+            break
+        w_s = sum(b[0] for b in blks)
+        k_s = w_s + sum(b[1] for b in blks)
+        d_s = (1 << k_s) - (3**w_s)
+        rot_last = [blks[-1]] + blks[:-1]
+        piv_cnt = 2 * k_rep + 1
+        ub_m1 = 0
+        pk = 0
+        rw = w_s
+        for idx_p in range(piv_cnt - 1):
+            bw, ba = rot_last[idx_p]
+            rw -= bw
+            ub_m1 += (1 << pk) * (3**rw) * ((1 << ba) - 1)
+            pk += bw + ba
+        rw -= rot_last[piv_cnt - 1][0]
+        tail_a_sum = sum(rot_last[j_x][1] for j_x in range(piv_cnt - 1, m_tot))
+        ub_m1 += (1 << pk) * (3**rw) * ((1 << tail_a_sum) - 1)
+        if not (d_s > 0 and (d_s % 7) != 0 and 4000 * ub_m1 < 3227 * d_s):
+            alt_ok = False
+            break
+
+    return {
+        "laurent_16x16_t4u4_u6_to_9_and_tropical_2adic_3adic_verified": sieve16_ok,
+        "laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_verified": sieve12_ok,
+        "alt_k_spike_multiprime_hensel_brox_and_9block_verified": alt_ok,
+    }
+
+
+def audit_w20_front_c_complete_5gram_debruijn_exp_and_diamond17() -> Dict[str, Any]:
+    """
+    Audit Wave 20 Front C (`Branches P1.2 & P5.19`):
+    1. Exact universal binary `5`-gram De Bruijn syzygies across `n = 16..600` (`32 -> 17`-coordinate
+       basis) + 16 periodic Collatz preimage families across `k_car in {0, 1, -1, -2}` isolating
+       `(c_00000, c_00011, c_00101, c_00111, c_01001, c_01011, c_01101, c_11111)`.
+    2. `T_diamond17` outside-Cones-4..18 `Phi_diamond2` descent, 15-tier `Cone 18 -> ... -> Cone 5`
+       cascade, `mod 16` post-climb non-reentry, `Int`/`Q_(6)^+` agreement, & `M1/M2/M3` separation.
+    """
+    syz5_ok = True
+    for n_v in range(16, 601):
+        s_b = bin(n_v)[2:]
+        g4 = binary_four_grams(n_v)
+        g5 = binary_five_grams(n_v)
+        lsb4 = n_v & 15
+        msb4 = int(s_b[:4], 2)
+        for v_4 in range(16):
+            if g5[2 * v_4] + g5[2 * v_4 + 1] + (1 if lsb4 == v_4 else 0) != g4[v_4]:
+                syz5_ok = False
+                break
+            if g5[v_4] + g5[16 + v_4] + (1 if msb4 == v_4 else 0) != g4[v_4]:
+                syz5_ok = False
+                break
+        if not syz5_ok:
+            break
+
+    basis_idx8 = (0, 3, 5, 7, 9, 11, 13, 31)
+    fams16 = [
+        (23, 0, 5_174_488, 4, (0, 0, 0, 0, 1, 0, 0, 0)),
+        (15, 1, 3_309, 4, (0, 0, 0, 0, -1, 0, 0, 0)),
+        (21, 1, 592_663, 5, (0, 0, 0, 0, 1, 1, 0, 0)),
+        (23, 1, 1_829_435, 5, (0, 0, 0, 0, -1, -1, 0, 0)),
+        (23, 1, 1_022_901, 6, (0, 0, 0, 0, -1, -1, 1, 0)),
+        (15, 1, 6_589, 6, (0, 0, 0, 0, 0, 0, -1, 0)),
+        (14, 1, 1_629, 1, (0, 1, 0, 0, -1, 0, 0, 0)),
+        (15, 1, 1_433, 1, (0, -1, 0, 0, 0, 0, 0, 0)),
+        (19, 0, 91_956, 2, (0, -1, 1, 0, 0, 0, 0, 0)),
+        (19, 1, 13_705, 2, (0, 1, -1, 0, 0, 1, 0, 0)),
+        (15, 1, 1_437, 3, (0, -1, 1, 1, 0, 0, -1, 0)),
+        (14, 1, 1_485, 3, (0, 0, 0, -1, 0, 0, 1, 0)),
+        (20, -1, 783_005, 7, (0, 0, 1, 0, 0, -1, 1, 1)),
+        (19, -1, 414_683, 7, (0, 0, 1, 1, 0, -1, 0, -1)),
+        (20, 0, 54_820, 0, (1, 1, -1, 0, 0, 1, 0, 0)),
+        (19, -1, 180_803, 0, (-1, 0, -1, 0, 1, 1, 0, 0)),
+    ]
+    locked_coords: Set[int] = set()
+    for pair_i in range(8):
+        pair_slopes: List[int] = []
+        for sub_i in range(2):
+            p_len, kc_val, a_blk, tgt_j, exp_slope8 = fams16[2 * pair_i + sub_i]
+            m_pow = 1 << p_len
+            diffs8 = []
+            diffs9 = []
+            for s_rep in (3, 4, 5):
+                rep_m = ((1 << (p_len * s_rep)) - 1) // (m_pow - 1)
+                n_o = (m_pow * a_blk * rep_m + 1) if kc_val == 0 else (a_blk * rep_m)
+                m_t = (3 * n_o + 1) // 2
+                if (n_o & 1) != 1 or (m_t % 3) != 2 or int_compressed_step(n_o, q=3) != m_t:
+                    syz5_ok = False
+                    break
+                g3n, g3m = binary_three_grams(n_o), binary_three_grams(m_t)
+                g4n, g4m = binary_four_grams(n_o), binary_four_grams(m_t)
+                g5n, g5m = binary_five_grams(n_o), binary_five_grams(m_t)
+                st9_n = (n_o.bit_length(), n_o.bit_count(), binary_alt_transitions(n_o), g3n[1], g3n[7], g4n[0], g4n[3], g4n[5], g4n[15])
+                st9_m = (m_t.bit_length(), m_t.bit_count(), binary_alt_transitions(m_t), g3m[1], g3m[7], g4m[0], g4m[3], g4m[5], g4m[15])
+                diffs9.append(tuple(st9_n[i_9] - st9_m[i_9] for i_9 in range(9)))
+                diffs8.append(tuple(g5n[idx_g] - g5m[idx_g] for idx_g in basis_idx8))
+            if not syz5_ok:
+                break
+            if diffs9[1] != diffs9[0] or diffs9[2] != diffs9[1]:
+                syz5_ok = False
+                break
+            obs1 = tuple(diffs8[1][j_i] - diffs8[0][j_i] for j_i in range(8))
+            obs2 = tuple(diffs8[2][j_i] - diffs8[1][j_i] for j_i in range(8))
+            if obs1 != exp_slope8 or obs2 != exp_slope8:
+                syz5_ok = False
+                break
+            if any(j_i != tgt_j and obs1[j_i] != 0 and j_i not in locked_coords for j_i in range(8)):
+                syz5_ok = False
+                break
+            pair_slopes.append(obs1[tgt_j])
+        if not syz5_ok or len(pair_slopes) != 2 or not (pair_slopes[0] > 0 and pair_slopes[1] < 0):
+            syz5_ok = False
+            break
+        locked_coords.add(fams16[2 * pair_i][3])
+    syz5_ok = syz5_ok and len(locked_coords) == 8
+
+    d17_out_ok = True
+    for x_t in range(3, 800):
+        if (
+            is_diamond3_cone4(x_t)
+            or is_diamond4_cone5(x_t)
+            or is_diamond5_cone6(x_t)
+            or is_diamond6_cone7(x_t)
+            or is_diamond7_cone8(x_t)
+            or is_diamond8_cone9(x_t)
+            or is_diamond9_cone10(x_t)
+            or is_diamond10_cone11(x_t)
+            or is_diamond11_cone12(x_t)
+            or is_diamond12_cone13(x_t)
+            or is_diamond13_cone14(x_t)
+            or is_diamond14_cone15(x_t)
+            or is_diamond15_cone16(x_t)
+            or is_diamond16_cone17(x_t)
+            or is_diamond17_cone18(x_t)
+        ):
+            continue
+        if cousin_diamond2_phi(cousin_diamond17_step_int(x_t, q=3)) >= cousin_diamond2_phi(x_t):
+            d17_out_ok = False
+            break
+
+    d17_casc_ok = True
+    for k_e in (62, 63, 66, 69):
+        for m_e in (1, 2):
+            x_c = (1 << k_e) * (3**m_e) - 644_322_801_523
+            y_c = cousin_diamond17_step_int(x_c, q=3)
+            if not (is_diamond17_cone18(x_c) and is_diamond16_cone17(y_c)):
+                d17_casc_ok = False
+                break
+    for m_nr in range(0, 20):
+        if is_diamond17_cone18(6 * (9**m_nr) - 1):
+            d17_casc_ok = False
+            break
+    d17_casc_ok = (
+        d17_casc_ok
+        and cousin_diamond17_block_return(13_835_057_410_959_362_189) == (34, 1)
+        and cousin_diamond17_block_return(221_360_928_240_191_817_869) == (32, 1)
+    )
+
+    d17_q6_ok = all(
+        cousin_diamond17_step_q6(Fraction(x_i, 1)) == Fraction(cousin_diamond17_step_int(x_i, q=3), 1)
+        for x_i in range(1, 200)
+    ) and all(
+        cousin_diamond17_step_q6(Fraction((1 << 66) * 3 * d_q - 644_322_801_523 * d_q + 2, d_q))
+        == cousin_diamond16_step_q6(Fraction((1 << 66) * 3 * d_q - 644_322_801_523 * d_q + 2, d_q))
+        for d_q in (5, 7, 11, 13)
+    )
+
+    cur_m1 = Fraction(1, 7)
+    for _ in range(5):
+        cur_m1 = cousin_diamond17_step_q6(cur_m1)
+    cur_m3 = 5
+    for _ in range(5):
+        cur_m3 = cousin_diamond17_step_int(cur_m3, q=7)
+    d17_cm_ok = (
+        cur_m1 == Fraction(1, 7)
+        and cousin_diamond17_step_int(-1, q=3) == -1
+        and cousin_diamond17_step_int(
+            cousin_diamond17_step_int(cousin_diamond17_step_int(-5, q=3), q=3), q=3
+        )
+        == -5
+        and cur_m3 == 5
+    )
+
+    return {
+        "five_gram_debruijn_syzygies_and_16_periodic_families_verified": syz5_ok,
+        "cousin_diamond17_outside_cones4to18_descent_verified": d17_out_ok,
+        "cousin_diamond17_cone18_15tier_cascade_verified": d17_casc_ok,
+        "cousin_diamond17_hensel_inv_and_int_q6_verified": d17_q6_ok,
+        "cousin_diamond17_countermodels_verified": d17_cm_ok,
+    }
+
+
+def audit_w20_front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy() -> Dict[str, Any]:
+    """
+    Audit Wave 20 Front D (`Branches P2.2 & P5.3`):
+    1. Complete mod-`3188646` (`2 * 3^13`, `1,062,882 / 3,188,646` surviving classes on `w >= 14`)
+       Markov bijection, `216/216` length-12 `mod 4096` weight-`<= 13` escapes, & `432`-prefix
+       length-13 `mod 8192` surviving lift (`1 + 11 + 48 + 107 + 133 + 93 + 34 + 5 = 432`).
+    2. `Mod 2187` span-18 (`5 < 64` at `844`) & span-23 (`60 < 64` at `1564`) and `Mod 6561`
+       span-25 (`88 < 128` at `5938`) stalls vs normalized `4374`-state 7-step `Mod 6561`
+       macro-selector (`128 = 2^7` in `15 <= span <= 26`, rate `7/26 > 1/4`) + `118,098`-bucket
+       6-bit (`s = 6`) bottom collision mod `3^14 = 4,782,969` achieving `M_0 = 124 <= 125`!
+    """
+    from . import cs_forest_transfer as cft
+
+    pow3_13 = 1_594_323
+    pow3_14 = 4_782_969
+    mod_3188646 = 3_188_646
+
+    surv512 = [27, 31, 47, 71, 91, 103, 111, 127, 155, 159, 167, 191, 231, 239, 251, 255, 283, 303, 327, 347, 359, 415, 423, 447, 495, 507, 511]
+    surv4096 = sorted([base + r_v for base in range(0, 4096, 512) for r_v in surv512])
+    surv8192 = sorted([base + r_v for base in range(0, 8192, 512) for r_v in surv512])
+
+    def _p_iter20(k_st: int, n_st: int) -> List[int]:
+        out_b: List[int] = []
+        c_v = n_st
+        for _ in range(k_st):
+            b_v = c_v & 1
+            out_b.append(b_v)
+            c_v = (3 * c_v + 1) // 2 if b_v else (c_v // 2)
+        return out_b
+
+    wt_counts8192 = [sum(1 for r_v in surv8192 if sum(_p_iter20(13, r_v)) == k_w) for k_w in (13, 12, 11, 10, 9, 8, 7, 6)]
+    mod3188646_ok = (
+        len(surv4096) == 216
+        and len(surv8192) == 432
+        and wt_counts8192 == [1, 11, 48, 107, 133, 93, 34, 5]
+        and pow(2, 14 + pow3_13, pow3_14) % pow3_14
+        == sum((3 ** (13 - idx_i)) * (1 << idx_i) for idx_i in range(14)) % pow3_14
+    )
+
+    dlog13_map: Dict[int, int] = {}
+    cur_p2 = 1
+    for e_i in range(2 * (3**12)):
+        dlog13_map[cur_p2] = e_i
+        cur_p2 = (cur_p2 * 2) % pow3_13
+
+    all216_esc_ok = len(surv4096) == 216
+    for r_4 in surv4096:
+        pref12 = _p_iter20(12, r_4)
+        w12 = sum(pref12) + 1
+        p3_w = 3**w12
+        ord_w = 2 * (3 ** (w12 - 1))
+        found_esc = False
+        for z_run in range(0, 3000):
+            u_cand = tuple(pref12 + [0] * z_run + [1])
+            l_u = len(u_cand)
+            c_u = generalized_affine_carry(u_cand, q=3)
+            a_u = (dlog13_map[c_u % pow3_13] - l_u) % ord_w
+            if a_u >= 3 and l_u + a_u <= 2500:
+                p2_la = 1 << (l_u + a_u)
+                if p2_la > c_u:
+                    y_q, rem_q = divmod(p2_la - c_u, p3_w)
+                    if rem_q == 0 and (y_q % 4096) == r_4 and cft.is_surviving_mod373248_class(y_q):
+                        found_esc = True
+                        break
+        if not found_esc:
+            all216_esc_ok = False
+            break
+
+    stalls_ok = (
+        _count_mod2187_span18_at_844() == 5
+        and _count_mod2187_span23_at_1564() == 60
+        and _count_mod6561_span25_at_5938() == 88
+    )
+
+    tbl4, tbl3 = _ensure_mod6561_factored_cache()
+    macro7_ok = len(tbl3) == 4374 and len(tbl4) == 162
+    for sample_u in (1, 2, 844, 1564, 5938, 6560):
+        seen7 = set()
+        for b_idx in range(128):
+            tup7 = choose_seven_step_ternary_carry_6561(sample_u, 0, b_idx)
+            tot7 = sum(tup7)
+            s1, s2, s3, s4, s5, s6, s7 = tup7
+            s_val = (
+                729
+                + 243 * (1 << s7)
+                + 81 * (1 << (s6 + s7))
+                + 27 * (1 << (s5 + s6 + s7))
+                + 9 * (1 << (s4 + s5 + s6 + s7))
+                + 3 * (1 << (s3 + s4 + s5 + s6 + s7))
+                + (1 << (tot7 - s1))
+            )
+            rem6561 = ((sample_u * (1 << tot7)) - s_val) % 6561
+            if not (15 <= tot7 <= 26 and rem6561 in (2187, 4374) and 10935 + s_val <= 5 * (1 << tot7)):
+                macro7_ok = False
+                break
+            seen7.add(tup7)
+        if len(seen7) != 128:
+            macro7_ok = False
+            break
+
+    e_zero = choose_bottom_6bit_collision_4782969(0)
+    bot6_ok = _BOTTOM_6BIT_4782969_CACHE is not None and len(_BOTTOM_6BIT_4782969_CACHE) == 118_098 and len(e_zero) == 6
+    for k_dl in (0, 1, 26, 27, 28, 123_456, 1_594_323, 3_188_645):
+        e6, e5, e4, e3, e2, e1 = choose_bottom_6bit_collision_4782969(k_dl)
+        lhs14 = ((1 << e1) + 3 * (1 << e2) + 9 * (1 << e3) + 27 * (1 << e4) + 81 * (1 << e5) + 243 * (1 << e6)) % pow3_14
+        if not (9 <= e6 < e5 < e4 < e3 < e2 < e1 <= 91 and lhs14 == pow(2, k_dl, pow3_14)):
+            bot6_ok = False
+            break
+
+    sub125_ok = macro7_ok and bot6_ok
+    u0_w6 = (1, 1, 0, 1, 1, 0, 1, 1, 0)
+    for b_bits, m_win in ((0, 124), (1, 128), (7, 150)):
+        if 101 + 26 * ((b_bits + 6) // 7) > 124 + (26 * b_bits) // 7 or m_win < 124 + (26 * b_bits) // 7:
+            sub125_ok = False
+            break
+        k7 = (b_bits + 6) // 7
+        w_tot = 7 * k7 + 13
+        b0 = (3**w_tot).bit_length()
+        delta3 = next(d_v for d_v in (3, 4, 5, 6) if ((b0 + 1 + d_v) % 6) in (2, 4))
+        a_sh = b0 + delta3
+        q3 = ((1 << (a_sh + 1)) - 1) // 3
+        l_len = m_win - delta3
+        leaves_seen = set()
+        for mask_v in range(min(1 << b_bits, 8)):
+            e_cur = l_len - 1
+            r_cur = q3 * (1 << e_cur)
+            m_rem = mask_v
+            gaps: List[int] = []
+            for _ in range(k7):
+                s1, s2, s3, s4, s5, s6, s7 = choose_seven_step_ternary_carry_6561(
+                    r_cur % 6561, e_cur % 4374, m_rem % 128
+                )
+                m_rem //= 128
+                for s_step in (s1, s2, s3, s4, s5, s6, s7):
+                    e_nxt = e_cur - s_step
+                    r_cur = (r_cur - (1 << e_nxt)) // 3
+                    e_cur = e_nxt
+                    gaps.append(s_step - 1)
+            gaps.reverse()
+            a_last = r_cur - (729 * 1085 + 7 * (3**12))
+            target14 = a_last % pow3_14
+            k_dl = 0 if (target14 % 3) == 1 else 1
+            ord_cur = 2
+            mod_cur = 3
+            for _ in range(1, 14):
+                mod_nxt = mod_cur * 3
+                for step_h in range(3):
+                    cand_k = k_dl + step_h * ord_cur
+                    if pow(2, cand_k, mod_nxt) == (target14 % mod_nxt):
+                        k_dl = cand_k
+                        break
+                ord_cur *= 3
+                mod_cur = mod_nxt
+            e6, e5, e4, e3, e2, e1 = choose_bottom_6bit_collision_4782969(k_dl)
+            runs = [
+                e6 - 9,
+                e5 - (e6 + 1),
+                e4 - (e5 + 1),
+                e3 - (e4 + 1),
+                e2 - (e3 + 1),
+                e1 - (e2 + 1),
+                e_cur - (e1 + 1),
+            ] + gaps
+            u_word: List[int] = list(u0_w6)
+            for z_r in runs:
+                u_word.extend([0] * z_r)
+                u_word.append(1)
+            u_tup = tuple(u_word)
+            y_gen = cft.exact_backward_quotient(1, u_tup, 0)
+            if not (
+                len(u_tup) == l_len <= m_win
+                and sum(u_tup) == w_tot
+                and cft.is_first_hit_one_pair(u_tup, 0)
+                and cft.is_surviving_mod373248_class(y_gen)
+                and (1 << m_win) <= y_gen < (1 << (m_win + 1))
+            ):
+                sub125_ok = False
+                break
+            leaves_seen.add(y_gen)
+        if len(leaves_seen) != min(1 << b_bits, 8):
+            sub125_ok = False
+            break
+
+    return {
+        "markov_mod3188646_and_mod8192_prefix432_lift_verified": mod3188646_ok,
+        "all216_len12_escapes_verified": all216_esc_ok,
+        "mod2187_and_mod6561_stalls_verified": stalls_ok,
+        "sub125_6bit_collision_rate_7_over_26_exponential_occupancy_verified": sub125_ok,
+        "sub125_min_m0": 124,
+        "sub125_rate_num": 7,
+        "sub125_rate_den": 26,
+    }
+
+
+def _dynamic_pred_c39_w19_farkas_covers_full_nonblocktri_or_quadratic_norm(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of false claim that Wave 19's 4-channel Farkas syzygies cover full non-block-triangular
+    `.B`+`.T` `d = 3` / `d >= 4` cones or that Parikh quadratic norms strictly orient rules on `c39`.
+    Zero hardcoded witness IDs.
+    """
+    req_k = (
+        "c39_full_nonblocktri_topleft_val",
+        "c39_3d_full_nonblocktri_strict_rules",
+        "c78_3d_full_nonblocktri_strict_rules",
+        "c39_4d_full_nonblocktri_strict_rules",
+        "c78_4d_full_nonblocktri_strict_rules",
+        "c39_w19_3d_farkas_max_pos_excess",
+        "c39_w19_4d_farkas_max_pos_excess",
+        "c39_parikh_quadratic_strict_rules",
+    )
+    if not all(k in entry for k in req_k) or not all(_is_strict_int(entry[k]) for k in req_k):
+        return True
+    if not _verify_c39_full_nonblocktri_and_quadratic_norm_ground_truth(
+        entry["c39_full_nonblocktri_topleft_val"],
+        entry["c39_3d_full_nonblocktri_strict_rules"],
+        entry["c78_3d_full_nonblocktri_strict_rules"],
+        entry["c39_4d_full_nonblocktri_strict_rules"],
+        entry["c78_4d_full_nonblocktri_strict_rules"],
+        entry["c39_w19_3d_farkas_max_pos_excess"],
+        entry["c39_w19_4d_farkas_max_pos_excess"],
+        entry["c39_parikh_quadratic_strict_rules"],
+    ):
+        return True
+    return (
+        entry["c39_w19_3d_farkas_max_pos_excess"] <= 0
+        and entry["c39_w19_4d_farkas_max_pos_excess"] <= 0
+    ) or entry["c39_parikh_quadratic_strict_rules"] > 0
+
+
+def _dynamic_pred_m1_no_one_block_31_to_35_odd_step_cycles(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of false claim that pure rational `31..35`-odd-step 1-block Syracuse dynamics
+    admit no positive cycles without `Z`-integrality `D | dp2IterCarry(shifts)`. Zero hardcoded IDs.
+    """
+    req_m = ("numerator", "denominator", "period_k", "weight_w", "m_blocks", "parity_vector")
+    if not all(k in entry for k in req_m):
+        return True
+    num, den = entry["numerator"], entry["denominator"]
+    k_per, w_exp, m_blk = entry["period_k"], entry["weight_w"], entry["m_blocks"]
+    pv_raw = entry["parity_vector"]
+    if (
+        not all(_is_strict_int(v_x) for v_x in (num, den, k_per, w_exp, m_blk))
+        or den <= 0
+        or (den & 1) != 1
+        or num <= 0
+        or m_blk != 1
+        or not (31 <= w_exp <= 35)
+        or k_per <= w_exp
+        or not isinstance(pv_raw, list)
+        or pv_raw != [1] * w_exp + [0] * (k_per - w_exp)
+    ):
+        return True
+    cur_f = Fraction(num, den)
+    x0 = cur_f
+    for b_v in pv_raw:
+        if (cur_f.numerator & 1) != b_v:
+            return True
+        cur_f = (3 * cur_f + 1) / 2 if b_v == 1 else (cur_f / 2)
+    return cur_f != x0
+
+
+def _dynamic_pred_laurent_12x12_mod243_covers_ray_5_34(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of false claim that Wave 19's `mod 243` `Q_u` resonant-ray sieve eliminates
+    the higher `12 x 12` (`T = 4, U = 3`) resonant ray `(5*W, 34*W)` at `u = 17`. Zero hardcoded IDs.
+    """
+    req_l = ("W", "K", "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243", "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729")
+    if not all(k in entry for k in req_l) or not all(_is_strict_int(entry[k]) for k in req_l):
+        return True
+    if entry["W"] < 1 or entry["K"] < 1:
+        return True
+    qu17 = ((1 << 17) - 1) * 34 * 34 + 3 * ((1 << 17) + 1) * 5 * 34 + 2 * ((1 << 17) - 1) * 5 * 5
+    if (
+        (qu17 % 243) != entry["laurent_12x12_t4u3_ray_5_34_u17_qu_mod243"]
+        or (qu17 % 729) != entry["laurent_12x12_t4u3_ray_5_34_u17_qu_mod729"]
+    ):
+        return True
+    return (qu17 % 243) != 0
+
+
+def _dynamic_pred_balanced_9block_seven_pivot_or_het_nonhensel_brox(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of false claim that 7-pivot eliminates balanced `m = 9` tuples OR non-Hensel
+    8-pivot eliminates multi-spike heterogeneous `m = 9` `2 | a_j` tuples on at least one rotation.
+    Zero hardcoded witness IDs.
+    """
+    for key_p, piv_p in (("balanced_9block_params", 7), ("het_multispike_9block_params", 8)):
+        if key_p in entry:
+            bp9 = entry[key_p]
+            if (
+                not isinstance(bp9, list)
+                or len(bp9) != 9
+                or not all(
+                    isinstance(pr, list)
+                    and len(pr) == 2
+                    and all(_is_strict_int(v_i) and v_i >= 1 for v_i in pr)
+                    for pr in bp9
+                )
+            ):
+                return True
+            w_tot = sum(pr[0] for pr in bp9)
+            k_tot = w_tot + sum(pr[1] for pr in bp9)
+            d_gap = (1 << k_tot) - (3**w_tot)
+            if d_gap <= 0 or any((pr[1] % 2) != 0 for pr in bp9):
+                return True
+
+            def _ub9(r_s: List[List[int]], p_c: int) -> int:
+                tot_u = 0
+                pref_k = 0
+                rem_w = sum(pr_x[0] for pr_x in r_s)
+                for idx_p in range(p_c - 1):
+                    bw_x, ba_x = r_s[idx_p]
+                    rem_w -= bw_x
+                    tot_u += (1 << pref_k) * (3**rem_w) * ((1 << ba_x) - 1)
+                    pref_k += bw_x + ba_x
+                rem_w -= r_s[p_c - 1][0]
+                tail_a = sum(r_s[j_x][1] for j_x in range(p_c - 1, 9))
+                tot_u += (1 << pref_k) * (3**rem_w) * ((1 << tail_a) - 1)
+                return tot_u
+
+            return any(_ub9(bp9[j_r:] + bp9[:j_r], piv_p) < 3 * d_gap for j_r in range(9))
+    return True
+
+
+def _dynamic_pred_five_gram_and_17var_debruijn_preimage_weight(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of `5`-gram weight `w_5g(n) = 2^(c_01101(n))` and 17-var De Bruijn weight
+    `w_17v(n) = 4^(c_01101(n)) / 2^(L(n))` on triples where all 9 Wave-19 De Bruijn coordinates
+    stay invariant between `seed` and `next_compressed`. Zero hardcoded IDs.
+    """
+    req_p = ("seed", "next_compressed", "preimage_5gram_even_sibling")
+    if not all(k in entry for k in req_p) or not all(_is_strict_int(entry[k]) for k in req_p):
+        return True
+    s_v, m_v = entry["seed"], entry["next_compressed"]
+    if (
+        s_v < 16
+        or m_v < 16
+        or entry["preimage_5gram_even_sibling"] != 2 * m_v
+        or (s_v & 1) != 1
+        or (m_v % 3) != 2
+        or int_compressed_step(s_v, q=3) != m_v
+    ):
+        return True
+    gs3, gm3 = binary_three_grams(s_v), binary_three_grams(m_v)
+    gs4, gm4 = binary_four_grams(s_v), binary_four_grams(m_v)
+    if (
+        s_v.bit_length(), s_v.bit_count(), binary_alt_transitions(s_v),
+        gs3[1], gs3[7], gs4[0], gs4[3], gs4[5], gs4[15],
+    ) != (
+        m_v.bit_length(), m_v.bit_count(), binary_alt_transitions(m_v),
+        gm3[1], gm3[7], gm4[0], gm4[3], gm4[5], gm4[15],
+    ):
+        return True
+
+    def _w_5g(n_v: int) -> Fraction:
+        return Fraction(1 << binary_five_grams(n_v)[13], 1)
+
+    def _w_17v(n_v: int) -> Fraction:
+        return Fraction(1 << (2 * binary_five_grams(n_v)[13]), 1 << n_v.bit_length())
+
+    return (_w_5g(2 * m_v) + _w_5g(s_v)) <= _w_5g(m_v) or (_w_17v(2 * m_v) + _w_17v(s_v)) <= _w_17v(m_v)
+
+
+def _dynamic_pred_phi2_on_cousin_diamond17_outside_cones4to17(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of 14-tier `omega^14` `T_diamond16` ranking (`Phi_diamond2` strictly decreasing
+    outside Cones 4..17) on `T_diamond17`. Zero hardcoded witness IDs.
+    """
+    if "cousin_diamond17_next" not in entry or "seed" not in entry:
+        return True
+    if not (_is_strict_int(entry["seed"]) and _is_strict_int(entry["cousin_diamond17_next"])):
+        return True
+    x_v = entry["seed"]
+    if (
+        x_v <= 2
+        or is_diamond3_cone4(x_v)
+        or is_diamond4_cone5(x_v)
+        or is_diamond5_cone6(x_v)
+        or is_diamond6_cone7(x_v)
+        or is_diamond7_cone8(x_v)
+        or is_diamond8_cone9(x_v)
+        or is_diamond9_cone10(x_v)
+        or is_diamond10_cone11(x_v)
+        or is_diamond11_cone12(x_v)
+        or is_diamond12_cone13(x_v)
+        or is_diamond13_cone14(x_v)
+        or is_diamond14_cone15(x_v)
+        or is_diamond15_cone16(x_v)
+        or is_diamond16_cone17(x_v)
+    ):
+        return True
+    y_v = cousin_diamond17_step_int(x_v, q=3)
+    if y_v != entry["cousin_diamond17_next"]:
+        return True
+    return cousin_diamond2_phi(y_v) < cousin_diamond2_phi(x_v)
+
+
+def _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4(
+    _dom: str, entry: Dict[str, Any]
+) -> bool:
+    """
+    Dynamic test of false claim that conditioning on the all-ones length-12 `mod 4096` prefix
+    `r = 4095` (`sum(u[:12]) == 12`) forces `parityWeight(u) >= 14` across length `>= 13` core words
+    OR that 6-step `Mod 2187` achieves `>= 64` tuples in span `<= 18` or `<= 23` OR that 7-step
+    `Mod 6561` achieves `>= 128` tuples in span `<= 25`. Zero hardcoded witness IDs.
+    """
+    req_k = (
+        "core_word",
+        "q_index",
+        "allones12_prefix_weight12",
+        "dyadic_mod2187_span18_min_tuples",
+        "dyadic_mod2187_span23_min_tuples",
+        "dyadic_mod6561_span25_min_tuples",
+    )
+    if not all(k in entry for k in req_k):
+        return True
+    cw_raw = entry["core_word"]
+    q_raw = entry["q_index"]
+    pw12_raw = entry["allones12_prefix_weight12"]
+    m18_raw = entry["dyadic_mod2187_span18_min_tuples"]
+    m23_raw = entry["dyadic_mod2187_span23_min_tuples"]
+    m25_raw = entry["dyadic_mod6561_span25_min_tuples"]
+    if (
+        not isinstance(cw_raw, list)
+        or len(cw_raw) < 13
+        or not all(_is_strict_int(b_v) and b_v in (0, 1) for b_v in cw_raw)
+        or not all(_is_strict_int(v_i) for v_i in (q_raw, pw12_raw, m18_raw, m23_raw, m25_raw))
+        or q_raw != 0
+        or m18_raw < 0
+        or m23_raw < 0
+        or m25_raw < 0
+    ):
+        return True
+    if m18_raw < 64 and m18_raw != _count_mod2187_span18_at_844():
+        return True
+    if m23_raw < 64 and m23_raw != _count_mod2187_span23_at_1564():
+        return True
+    if m25_raw < 128 and m25_raw != _count_mod6561_span25_at_5938():
+        return True
+    from . import cs_forest_transfer as cft
+
+    u_t = tuple(cw_raw)
+    if sum(u_t[:12]) != pw12_raw or sum(u_t[:12]) != 12 or not cft.is_first_hit_one_pair(u_t, 0):
+        return True
+    y_v = cft.exact_backward_quotient(1, u_t, 0)
+    if not cft.is_surviving_mod373248_class(y_v):
+        return True
+    return (sum(u_t) >= 14) or (m18_raw >= 64) or (m23_raw >= 64) or (m25_raw >= 128)
+
+
+def run_wave20_whole_space_campaign(bank_path: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Execute the complete Wave 20 whole-space red-team, choice-free quadratic/bilinear vector-norm
+    collapse + 8-parameter `d = 3` (`3 x 3`) & 9-parameter `d >= 4` (`4 x 4+`) full non-block-triangular
+    `.B`+`.T` cones & Farkas syzygies + unconditional `1..35`-cycle freedom & alternating-period `k`-spike
+    `.R`-carrying `leftAnchoredDP2Step` exclusions, symmetric `16 x 16` (`T = 4, U = 4`) `u = 6..9`
+    global non-vanishing & dual `(2, 3)`-adic tropical valuation horizon + `12 x 12` (`T = 4, U = 3`)
+    `u = 10..13` global non-vanishing & `mod 729` resonant-ray elimination + alternating multi-prime
+    Hensel Brox & `m = 9` elimination, binary De Bruijn complete `(0, infty)^32` `5`-gram (`17`-basis)
+    exponential preimage impossibility + 17th solvable cousin `T_diamond17` (`omega^15`), and
+    complete mod-`3188646` (`2 * 3^13`, `w >= 14`) Markov bijection + `432`-prefix `mod 8192` lift +
+    sub-`125`-threshold (`M_0 = 124 <= 125`) steeper-than-`1/4` (`rate = 7/26 > 1/4`) exponential
+    dyadic-window occupancy.
+    """
+    u_gate = audit_universality_gate(
+        "Wave20_WholeSpace_W20_1_to_W20_4",
+        is_finite_m_table=False,
+        is_finite_n_table=False,
+        is_bounded_weight_table=False,
+        uses_native_decide=False,
+        uses_sorry=False,
+        axioms_used=("propext", "Classical.choice", "Quot.sound"),
+    )
+    bank = load_witness_bank(bank_path)
+    wb_truth = verify_witness_bank_ground_truth(bank_path)
+
+    gate_c39_full_nb = evaluate_hypothesis_against_witness_bank(
+        "Wave19FarkasCoversFullNonBlockTri3D4DOrParikhQuadraticNorm",
+        _dynamic_pred_c39_w19_farkas_covers_full_nonblocktri_or_quadratic_norm,
+        domains=("z_pos_high_glide",),
+        bank_path=bank_path,
+    )
+    gate_m1_dp2_34cyc = evaluate_hypothesis_against_witness_bank(
+        "PureRationalNoOneBlock31To35OddStepCycles",
+        _dynamic_pred_m1_no_one_block_31_to_35_odd_step_cycles,
+        domains=("m1_q2_pos",),
+        bank_path=bank_path,
+    )
+    gate_laur_mod243 = evaluate_hypothesis_against_witness_bank(
+        "Laurent12x12Mod243EliminatesHigherResonantRay5W34W",
+        _dynamic_pred_laurent_12x12_mod243_covers_ray_5_34,
+        domains=("log2_3_convergents",),
+        bank_path=bank_path,
+    )
+    gate_m1_9blk = evaluate_hypothesis_against_witness_bank(
+        "SevenPivotOrNonHenselEightPivotEliminates9BlockTuples",
+        _dynamic_pred_balanced_9block_seven_pivot_or_het_nonhensel_brox,
+        domains=("m1_q2_pos",),
+        bank_path=bank_path,
+    )
+    gate_5gram = evaluate_hypothesis_against_witness_bank(
+        "Complete5GramAnd17VarDeBruijnPreimageWeight",
+        _dynamic_pred_five_gram_and_17var_debruijn_preimage_weight,
+        domains=("z_pos_high_glide",),
+        bank_path=bank_path,
+    )
+    gate_phi2_d17 = evaluate_hypothesis_against_witness_bank(
+        "OutsideCones4to17Phi2OnCousinDiamond17",
+        _dynamic_pred_phi2_on_cousin_diamond17_outside_cones4to17,
+        domains=("z_pos_high_glide",),
+        bank_path=bank_path,
+    )
+    gate_allones12_w14 = evaluate_hypothesis_against_witness_bank(
+        "Len12AllOnesPrefixForcesWeight14OrSub4Mod2187Mod6561",
+        _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4,
+        domains=("z_pos_high_glide",),
+        bank_path=bank_path,
+    )
+
+    front_a = audit_w20_front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k()
+    front_b = audit_w20_front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox()
+    front_c = audit_w20_front_c_complete_5gram_debruijn_exp_and_diamond17()
+    front_d = audit_w20_front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy()
+
+    passed = (
+        u_gate.passed
+        and bool(wb_truth["all_witnesses_ground_truth_verified"])
+        and (not gate_c39_full_nb["passed"])
+        and gate_c39_full_nb["minimal_failure"]
+        == ("z_pos_high_glide", "ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK")
+        and (not gate_m1_dp2_34cyc["passed"])
+        and gate_m1_dp2_34cyc["minimal_failure"]
+        == ("m1_q2_pos", "M1_DP2_34CYCLE_3335432903959477_OVER_267443361963083")
+        and (not gate_laur_mod243["passed"])
+        and gate_laur_mod243["minimal_failure"]
+        == ("log2_3_convergents", "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34")
+        and (not gate_m1_9blk["passed"])
+        and ("m1_q2_pos", "M1_BALANCED_9BLOCK_SEVEN_PIVOT_ESCAPE") in gate_m1_9blk["failures"]
+        and ("m1_q2_pos", "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE") in gate_m1_9blk["failures"]
+        and (not gate_5gram["passed"])
+        and gate_5gram["minimal_failure"]
+        == ("z_pos_high_glide", "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2")
+        and (not gate_phi2_d17["passed"])
+        and gate_phi2_d17["minimal_failure"]
+        == ("z_pos_high_glide", "ZPOS_COUSIN_DIAMOND17_CONE18_221360928240191817869_JUMP")
+        and (not gate_allones12_w14["passed"])
+        and gate_allones12_w14["minimal_failure"]
+        == ("z_pos_high_glide", "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS")
+        and bool(front_a["c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified"])
+        and bool(front_a["simultaneous_full_nonblocktri_3d_4d_farkas_verified"])
+        and bool(front_a["dp2_no_1_35_cycles_and_alt_k_spike_exclusions_verified"])
+        and bool(front_b["laurent_16x16_t4u4_u6_to_9_and_tropical_2adic_3adic_verified"])
+        and bool(front_b["laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_verified"])
+        and bool(front_b["alt_k_spike_multiprime_hensel_brox_and_9block_verified"])
+        and bool(front_c["five_gram_debruijn_syzygies_and_16_periodic_families_verified"])
+        and bool(front_c["cousin_diamond17_outside_cones4to18_descent_verified"])
+        and bool(front_c["cousin_diamond17_cone18_15tier_cascade_verified"])
+        and bool(front_c["cousin_diamond17_hensel_inv_and_int_q6_verified"])
+        and bool(front_c["cousin_diamond17_countermodels_verified"])
+        and bool(front_d["markov_mod3188646_and_mod8192_prefix432_lift_verified"])
+        and bool(front_d["all216_len12_escapes_verified"])
+        and bool(front_d["mod2187_and_mod6561_stalls_verified"])
+        and bool(front_d["sub125_6bit_collision_rate_7_over_26_exponential_occupancy_verified"])
+        and int(front_d["sub125_min_m0"]) <= 125
+        and int(front_d["sub125_rate_num"]) * 4 > int(front_d["sub125_rate_den"])
+    )
+    return {
+        "passed": passed,
+        "verdict": "REDTEAM-PASSED" if passed else "FALSIFIED",
+        "universality_gate_passed": u_gate.passed,
+        "witness_bank_total_entries": sum(len(v) for v in bank["domains"].values()),
+        "witness_bank_falsified_count": len(bank["falsified_hypotheses"]),
+        "witness_bank_ground_truth_verified": bool(wb_truth["all_witnesses_ground_truth_verified"]),
+        "front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k": front_a,
+        "front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox": front_b,
+        "front_c_complete_5gram_debruijn_exp_and_diamond17": front_c,
+        "front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy": front_d,
+    }
+
+
+_PURE_MEMO_TARGETS: Tuple[str, ...] = (
+    "audit_track1_wave1_lp_cycles",
+    "audit_track3_wave1_forest_transfer",
+    "audit_track2_wave1_sat_lyapunov",
+    "audit_track1_wave2_lp_cycles",
+    "audit_track3_wave2_forest_transfer",
+    "audit_track2_wave2_sat_lyapunov",
+    "audit_track3_wave3_forest_transfer",
+    "audit_track2_wave3_sat_lyapunov",
+    "audit_track1_wave3_lp_cycles",
+    "audit_h1_berg_meinardus_radial_hardy_barrier",
+    "audit_h2_furstenberg_zero_entropy_and_mod3_pinning",
+    "audit_h3_simultaneous_pade_and_2block_resultant",
+    "audit_h4_presburger_collapse_and_polynomial_sos_barrier",
+    "audit_syracuse_laurent_valuation_monomial_barrier",
+    "synthesize_nonlocal_cousin_invariant_and_redteam_collatz",
+    "synthesize_and_redteam_backward_quotient_tree_invariants",
+    "audit_w5_front_a_nonradial_preimage_superharmonicity",
+    "audit_w5_front_b_cousin_diamond2_multiterm_and_nontri_matrices",
+    "audit_w5_front_c_beukers_rhin_mblock_and_antipodal_primes",
+    "audit_w5_front_d_coupled_q_rays_and_pi2_calibration",
+    "audit_w6_front_a_coupled_core_preimage_barrier",
+    "audit_w6_front_b_zero_diag_block_return_and_cousin_diamond3",
+    "audit_w6_front_c_laurent_determinants_and_2block_locks",
+    "audit_w6_front_d_cross_ray_disjointness_and_prefix_covering",
+    "audit_w7_front_a_laurent_bridge_and_common_order_primes",
+    "audit_w7_front_b_binary_digit_weights_and_mahler_tauberian",
+    "audit_w7_front_c_hofbauer_waldmann_3d_vass_and_diamond4",
+    "audit_w7_front_d_markov_shift_q0_envelope_and_l2_dispersion",
+    "audit_w8_front_a_srs_10_of_11_towers_and_omega_k_barriers",
+    "audit_w8_front_b_cyclotomic_331_and_laurent_extrapolation",
+    "audit_w8_front_c_ripple_carry_window_kgram_and_diamond5",
+    "audit_w8_front_d_cross_scale_q0_collisions_and_markov_mod6",
+    "audit_w9_front_a_srs_d2_barrier_d3_omit_r9_and_zantema",
+    "audit_w9_front_b_laurent_4x4_twobase_and_coprime_sieve",
+    "audit_w9_front_c_stateful_automaton_barrier_and_diamond6",
+    "audit_w9_front_d_global_collision_and_markov_pow3",
+    "audit_w10_front_a_srs_omit_r8_termination_and_labelled_syzygies",
+    "audit_w10_front_b_coprime_prime_divisor_law_mod24_and_laurent_6x6",
+    "audit_w10_front_c_stern_ocn_barrier_and_diamond7",
+    "audit_w10_front_d_dyadic_window_pinning_and_markov_mod54",
+    "audit_w11_front_a_left_anchored_dp_and_mersenne_r8_barrier",
+    "audit_w11_front_b_reciprocity_sylow_and_laurent_t3u2",
+    "audit_w11_front_c_general_mixed_sign_ocn_and_diamond8",
+    "audit_w11_front_d_supercritical_dyadic_and_markov_mod162",
+    "audit_w12_front_a_nonparikh_omit_r3_and_dp2_m1_prefix",
+    "audit_w12_front_b_confluent_t_sq_9x9_and_mod24_1_sylow",
+    "audit_w12_front_c_exp_bitlength_and_diamond9",
+    "audit_w12_front_d_markov_mod486_and_cell_occupancy",
+    "audit_w13_front_a_fullrank_d2_and_coupled_dp2",
+    "audit_w13_front_b_second_order_confluent_6x6_zeros_and_brox_squeeze",
+    "audit_w13_front_c_cube_root2_mod3k_spine_and_diamond10",
+    "audit_w13_front_d_markov_mod1458_and_lower_bound_occupancy",
+    "audit_w14_front_a_d2_perron_farkas_and_iterated_dp2",
+    "audit_w14_front_b_rank4_joint_lcm_9x9_all_u_and_two_pivot_brox",
+    "audit_w14_front_c_equal_order_popcount_and_diamond11",
+    "audit_w14_front_d_markov_mod4374_and_quadratic_occupancy",
+    "audit_w15_front_a_nonuniform_d2_and_dp2_10cycle_twoblock",
+    "audit_w15_front_b_arbitrary_u_confluence_9x9_conefree_and_three_pivot_brox",
+    "audit_w15_front_c_popcount_penalizing_alt_trans_and_diamond12",
+    "audit_w15_front_d_markov_mod13122_and_arbitrary_degree_occupancy",
+    "audit_w16_front_a_coupled_r_bnd_t_toprow_and_dp2_15cycle_threeblock",
+    "audit_w16_front_b_rect_lcm_all_u_gt_t_9x9_rays_and_p_pivot_brox",
+    "audit_w16_front_c_three_var_lpt_exp_and_diamond13",
+    "audit_w16_front_d_markov_mod39366_and_compressed_exponential_occupancy",
+    "audit_w17_front_a_bidirectional_b_t_and_dp2_20cycle_all_m",
+    "audit_w17_front_b_rect_dominance_12x12_t4u3_and_6block_brox",
+    "audit_w17_front_c_four_var_runs_2gram_exp_and_diamond14",
+    "audit_w17_front_d_markov_mod118098_and_243x_steeper_exponential_occupancy",
+    "audit_w18_front_a_dual_bt_3d_block_nilp_and_dp2_25cycle_infinite_m",
+    "audit_w18_front_b_rect_general_u_lcm_12x12_multiu_and_all_m_brox",
+    "audit_w18_front_c_complete_3gram_debruijn_exp_and_diamond15",
+    "audit_w18_front_d_markov_mod354294_and_sub250_slope5_exponential_occupancy",
+    "audit_w19_front_a_expanding_b_multichan_4d_and_dp2_30cycle_het_m",
+    "audit_w19_front_b_12x12_u9_resonant_16x16_t4u4_and_multispike_brox",
+    "audit_w19_front_c_complete_4gram_debruijn_exp_and_diamond16",
+    "audit_w19_front_d_markov_mod1062882_and_sub160_slope4_exponential_occupancy",
+    "audit_w20_front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k",
+    "audit_w20_front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox",
+    "audit_w20_front_c_complete_5gram_debruijn_exp_and_diamond17",
+    "audit_w20_front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy",
+)
+
+for _pure_fn_name in _PURE_MEMO_TARGETS:
+    globals()[_pure_fn_name] = _memoize_pure_dict(globals()[_pure_fn_name])
+
+_EXCLUDED_SELF_CAMPAIGN_NAMES: frozenset[str] = frozenset(
+    {f"run_wave{_idx}_whole_space_campaign" for _idx in range(4, 21)}
+    | {"run_full_redteam_harness"}
+)
+
+
+def _init_redteam_callee_snapshots() -> None:
+    import sys as _sys
+    from . import (
+        boost_mechanisms as _bm,
+        boost_obstructions as _bo,
+        cs_forest_transfer as _cft,
+        cs_lp_cycles as _clp,
+        cs_sat_lyapunov as _csl,
+        cycles as _cyc,
+        parity_2adic as _p2a,
+    )
+
+    self_mod = _sys.modules[__name__]
+    snapshots: List[Tuple[Dict[str, Any], Tuple[Tuple[str, Any], ...]]] = []
+    self_entries = tuple(
+        (k, v)
+        for k, v in self_mod.__dict__.items()
+        if callable(v) and not k.startswith("__") and k not in _EXCLUDED_SELF_CAMPAIGN_NAMES
+    )
+    snapshots.append((self_mod.__dict__, self_entries))
+    for dep_mod in (_bm, _bo, _cft, _clp, _csl, _cyc, _p2a):
+        dep_entries = tuple(
+            (k, v)
+            for k, v in dep_mod.__dict__.items()
+            if callable(v) and not k.startswith("__")
+        )
+        snapshots.append((dep_mod.__dict__, dep_entries))
+    _REDTEAM_MODULE_CALLEE_SNAPSHOTS[:] = snapshots
+
+
+_WAVE_CAMPAIGN_CACHE: Dict[Tuple[str, str, int, int], Dict[str, Any]] = {}
+
+
+def _memoize_wave_campaign(
+    fn: Callable[[Optional[Path]], Dict[str, Any]],
+) -> Callable[[Optional[Path]], Dict[str, Any]]:
+    """
+    Memoize default-bank `run_wave*_whole_space_campaign(bank_path=None)` calls keyed on
+    `(fn_name, resolved_bank_path, st_mtime_ns, st_size)`, automatically bypassing cache
+    whenever a custom `bank_path` is passed or any internal/cross-module callee is patched.
+    """
+    fn_key = fn.__qualname__
+
+    @wraps(fn)
+    def _wrapped(bank_path: Optional[Path] = None) -> Dict[str, Any]:
+        can_cache = (
+            bank_path is None
+            and bool(_REDTEAM_MODULE_CALLEE_SNAPSHOTS)
+            and _are_redteam_callees_unpatched()
+        )
+        stat_key: Optional[Tuple[str, str, int, int]] = None
+        if can_cache:
+            try:
+                target = default_witness_bank_path().resolve()
+                if target.is_file():
+                    st = target.stat()
+                    stat_key = (fn_key, str(target), st.st_mtime_ns, st.st_size)
+                    if stat_key in _WAVE_CAMPAIGN_CACHE:
+                        return copy.deepcopy(_WAVE_CAMPAIGN_CACHE[stat_key])
+            except OSError:
+                stat_key = None
+        res = fn(bank_path)
+        if (
+            can_cache
+            and stat_key is not None
+            and bool(res.get("passed"))
+            and _are_redteam_callees_unpatched()
+        ):
+            _WAVE_CAMPAIGN_CACHE[stat_key] = copy.deepcopy(res)
+        return res
+
+    return _wrapped
+
+
+for _wave_idx in range(4, 21):
+    _wave_fn_name = f"run_wave{_wave_idx}_whole_space_campaign"
+    globals()[_wave_fn_name] = _memoize_wave_campaign(globals()[_wave_fn_name])
+
+_init_redteam_callee_snapshots()

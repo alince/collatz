@@ -258,27 +258,116 @@ def _strip_lean_comments(source: str) -> str:
     n = len(source)
     depth = 0
     while i < n:
-        if depth == 0 and source[i : i + 2] == "--":
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        if source[i : i + 2] == "/-":
-            depth += 1
-            i += 2
-            continue
-        if depth > 0 and source[i : i + 2] == "-/":
-            depth -= 1
-            i += 2
-            continue
         if depth == 0:
-            out.append(source[i])
-        elif source[i] == "\n":
-            out.append("\n")
-        i += 1
+            p_line = source.find("--", i)
+            p_open = source.find("/-", i)
+            if p_line == -1 and p_open == -1:
+                out.append(source[i:])
+                break
+            if p_line != -1 and (p_open == -1 or p_line < p_open):
+                if p_line > i:
+                    out.append(source[i:p_line])
+                nl = source.find("\n", p_line + 2)
+                if nl == -1:
+                    break
+                i = nl
+            else:
+                if p_open > i:
+                    out.append(source[i:p_open])
+                depth = 1
+                i = p_open + 2
+        else:
+            p_open = source.find("/-", i)
+            p_close = source.find("-/", i)
+            if p_open == -1 and p_close == -1:
+                nl_count = source.count("\n", i)
+                if nl_count:
+                    out.append("\n" * nl_count)
+                break
+            if p_open != -1 and (p_close == -1 or p_open < p_close):
+                nl_count = source.count("\n", i, p_open)
+                if nl_count:
+                    out.append("\n" * nl_count)
+                depth += 1
+                i = p_open + 2
+            else:
+                nl_count = source.count("\n", i, p_close)
+                if nl_count:
+                    out.append("\n" * nl_count)
+                depth -= 1
+                i = p_close + 2
     return "".join(out)
 
 
 _LEAN4_AUDIT_CACHE: Dict[Tuple[str, str], Dict[str, object]] = {}
+_LEAN4_STAT_TO_KEY: Dict[Tuple[object, ...], Tuple[str, str]] = {}
+
+
+def _collect_olean_stat_entries(pkg_dir: Path) -> Optional[Tuple[Tuple[str, int, int], ...]]:
+    """
+    Collect sorted `(rel_path, st_mtime_ns, st_size)` entries for compiled `.olean`
+    artifacts under `.lake/build/lib/lean` (returns `()` when directory is absent,
+    or `None` on transient `OSError`).
+    """
+    olean_lib_dir = pkg_dir / ".lake" / "build" / "lib" / "lean"
+    try:
+        if not olean_lib_dir.is_dir():
+            return ()
+        entries: List[Tuple[str, int, int]] = []
+        for of in sorted(olean_lib_dir.rglob("*.olean")):
+            st = of.stat()
+            entries.append((str(of.relative_to(pkg_dir)), st.st_mtime_ns, st.st_size))
+        return tuple(entries)
+    except OSError:
+        return None
+
+
+def _compute_lean_stat_signature(
+    pkg_dir: Path,
+    lean_files: List[Path],
+    lean_bin: Path,
+    lake_bin: Optional[Path],
+) -> Optional[Tuple[object, ...]]:
+    """
+    Build a fast `(path, st_mtime_ns, st_size)` signature across executables,
+    Lake config files, all `.lean` sources, and all `.olean` build artifacts.
+    """
+    try:
+        cfg_entries: List[Tuple[str, Optional[int], Optional[int]]] = []
+        for cfg_name in ("lean-toolchain", "lakefile.lean", "lake-manifest.json"):
+            cfg_path = pkg_dir / cfg_name
+            if cfg_path.is_file():
+                st = cfg_path.stat()
+                cfg_entries.append((cfg_name, st.st_mtime_ns, st.st_size))
+            else:
+                cfg_entries.append((cfg_name, None, None))
+        lean_entries: List[Tuple[str, int, int]] = []
+        for lf in lean_files:
+            st = lf.stat()
+            rel_lf = str(lf.relative_to(pkg_dir)) if lf.is_relative_to(pkg_dir) else str(lf)
+            lean_entries.append((rel_lf, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    olean_entries = _collect_olean_stat_entries(pkg_dir)
+    if olean_entries is None:
+        return None
+    return (
+        str(lean_bin),
+        str(lake_bin) if lake_bin is not None else None,
+        tuple(cfg_entries),
+        tuple(lean_entries),
+        olean_entries,
+    )
+
+
+def _hash_olean_entries(olean_entries: Optional[Tuple[Tuple[str, int, int], ...]]) -> str:
+    h = hashlib.sha256()
+    if olean_entries is None:
+        h.update(b"<stat-error>")
+    else:
+        for rel_p, mtime_ns, size in olean_entries:
+            h.update(f"{rel_p}:{mtime_ns}:{size}\n".encode("utf-8"))
+    return h.hexdigest()
 
 _LAKE_SEQUENTIAL_TARGETS: Tuple[str, ...] = (
     "+CollatzFormal.Core",
@@ -357,11 +446,15 @@ _LAKE_SEQUENTIAL_TARGETS: Tuple[str, ...] = (
     "+CollatzFormal.Wave18WholeSpace",
     "+CollatzFormal.Wave19WholeSpaceCore",
     "+CollatzFormal.Wave19WholeSpace",
+    "+CollatzFormal.Wave20WholeSpaceCore",
+    "+CollatzFormal.Wave20WholeSpace",
     "+CollatzFormal",
 )
 
 
 _STDLIB_SUBPROCESS_RUN = subprocess.run
+_STDLIB_SUBPROCESS_POPEN = subprocess.Popen
+_STDLIB_PERF_COUNTER = time.perf_counter
 
 
 def _decode_proc_stream(stream: object) -> str:
@@ -450,6 +543,18 @@ def _run_process_tree_bounded(
         )
 
 
+_ORIG_RUN_PROCESS_TREE_BOUNDED = _run_process_tree_bounded
+
+
+def _is_lean_exec_unmocked() -> bool:
+    return (
+        (subprocess.run is _STDLIB_SUBPROCESS_RUN)
+        and (subprocess.Popen is _STDLIB_SUBPROCESS_POPEN)
+        and (_run_process_tree_bounded is _ORIG_RUN_PROCESS_TREE_BOUNDED)
+        and (time.perf_counter is _STDLIB_PERF_COUNTER)
+    )
+
+
 def verify_lean4_kernel_proofs(
     timeout_sec: float = 900.0,
     bypass_cache: bool = False,
@@ -484,13 +589,29 @@ def verify_lean4_kernel_proofs(
     lean_path = pkg_dir / "CollatzFormal.lean"
     lean_files = get_collatz_lean_files()
 
+    unmocked_exec = _is_lean_exec_unmocked()
+    can_use_cache = (not bypass_cache) and unmocked_exec
+    resolved_bins: Optional[Tuple[Optional[Path], Optional[Path]]] = None
+    if can_use_cache and _LEAN4_AUDIT_CACHE:
+        lean_bin_fast = find_lean4_executable()
+        lake_bin_fast = find_lake_executable()
+        resolved_bins = (lean_bin_fast, lake_bin_fast)
+        if lean_bin_fast is not None:
+            stat_sig = _compute_lean_stat_signature(
+                pkg_dir, lean_files, lean_bin_fast, lake_bin_fast
+            )
+            if stat_sig is not None:
+                stat_cache_key = _LEAN4_STAT_TO_KEY.get(stat_sig)
+                if stat_cache_key is not None and stat_cache_key in _LEAN4_AUDIT_CACHE:
+                    return copy.deepcopy(_LEAN4_AUDIT_CACHE[stat_cache_key])
+
     theorem_names: List[str] = []
     seen_theorems: Set[str] = set()
     duplicate_theorems: List[str] = []
     forbidden_tokens_found: List[str] = []
     hasher = hashlib.sha256()
 
-    for cfg_name in ("lean-toolchain", "lakefile.lean"):
+    for cfg_name in ("lean-toolchain", "lakefile.lean", "lake-manifest.json"):
         cfg_path = pkg_dir / cfg_name
         if cfg_path.is_file():
             hasher.update(cfg_name.encode("utf-8"))
@@ -498,7 +619,8 @@ def verify_lean4_kernel_proofs(
 
     for lf in lean_files:
         raw_src = lf.read_text(encoding="utf-8")
-        hasher.update(str(lf.relative_to(pkg_dir)).encode("utf-8"))
+        rel_lf = str(lf.relative_to(pkg_dir)) if lf.is_relative_to(pkg_dir) else str(lf)
+        hasher.update(rel_lf.encode("utf-8"))
         hasher.update(raw_src.encode("utf-8"))
         stripped = _strip_lean_comments(raw_src)
         for thm in re.findall(r"^\s*theorem\s+([A-Za-z0-9_']+)", stripped, flags=re.MULTILINE):
@@ -517,8 +639,11 @@ def verify_lean4_kernel_proofs(
         and len(theorem_names) > 0
     )
 
-    lean_bin = find_lean4_executable()
-    lake_bin = find_lake_executable()
+    if resolved_bins is not None:
+        lean_bin, lake_bin = resolved_bins
+    else:
+        lean_bin = find_lean4_executable()
+        lake_bin = find_lake_executable()
     if lean_bin is None:
         return {
             "lean_available": False,
@@ -537,9 +662,15 @@ def verify_lean4_kernel_proofs(
             "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
         }
 
-    cache_key = (hasher.hexdigest(), str(lean_bin))
-    if not bypass_cache and cache_key in _LEAN4_AUDIT_CACHE:
-        return copy.deepcopy(_LEAN4_AUDIT_CACHE[cache_key])
+    src_digest = hasher.hexdigest()
+    pre_olean_digest = _hash_olean_entries(_collect_olean_stat_entries(pkg_dir))
+    bin_pair_key = f"{lean_bin}::{lake_bin}"
+    pre_cache_key = (f"{src_digest}:{pre_olean_digest}", bin_pair_key)
+    if can_use_cache and pre_cache_key in _LEAN4_AUDIT_CACHE:
+        cur_sig = _compute_lean_stat_signature(pkg_dir, lean_files, lean_bin, lake_bin)
+        if cur_sig is not None:
+            _LEAN4_STAT_TO_KEY[cur_sig] = pre_cache_key
+        return copy.deepcopy(_LEAN4_AUDIT_CACHE[pre_cache_key])
 
     timed_out = False
     timeout_diag_parts: List[str] = []
@@ -780,8 +911,13 @@ def verify_lean4_kernel_proofs(
         "pure_kernel_verified": pure_kernel,
         "elapsed_ms": elapsed_ms,
     }
-    if pure_kernel:
-        _LEAN4_AUDIT_CACHE[cache_key] = copy.deepcopy(result)
+    if pure_kernel and unmocked_exec and _is_lean_exec_unmocked():
+        post_olean_digest = _hash_olean_entries(_collect_olean_stat_entries(pkg_dir))
+        post_cache_key = (f"{src_digest}:{post_olean_digest}", bin_pair_key)
+        _LEAN4_AUDIT_CACHE[post_cache_key] = copy.deepcopy(result)
+        post_sig = _compute_lean_stat_signature(pkg_dir, lean_files, lean_bin, lake_bin)
+        if post_sig is not None:
+            _LEAN4_STAT_TO_KEY[post_sig] = post_cache_key
     return result
 
 
@@ -847,6 +983,7 @@ def generate_full_proof_suite_report() -> Dict[str, object]:
         run_wave17_whole_space_campaign,
         run_wave18_whole_space_campaign,
         run_wave19_whole_space_campaign,
+        run_wave20_whole_space_campaign,
     )
 
     thm23_25_boost = verify_boost_three_line_counter_model_matrix()
@@ -867,6 +1004,7 @@ def generate_full_proof_suite_report() -> Dict[str, object]:
     wave17_cert = run_wave17_whole_space_campaign()
     wave18_cert = run_wave18_whole_space_campaign()
     wave19_cert = run_wave19_whole_space_campaign()
+    wave20_cert = run_wave20_whole_space_campaign()
     lean4_cert = verify_lean4_kernel_proofs()
 
     return {
@@ -946,5 +1084,6 @@ def generate_full_proof_suite_report() -> Dict[str, object]:
         "wave17_whole_space_campaign": wave17_cert,
         "wave18_whole_space_campaign": wave18_cert,
         "wave19_whole_space_campaign": wave19_cert,
+        "wave20_whole_space_campaign": wave20_cert,
         "lean4_kernel_verification": lean4_cert,
     }

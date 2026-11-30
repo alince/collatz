@@ -5,10 +5,181 @@ Counter-Model Falsifier & CEGAR Obstruction Verifier).
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import io
 import math
 import unittest
 from fractions import Fraction
+from functools import wraps
 from pathlib import Path
+from typing import Callable, Dict, Optional, Sequence, Tuple
+from unittest import mock
+
+def _shared_test_runtime_state() -> Dict[str, object]:
+    import collatz_analysis as _ca_pkg
+    import collatz_analysis.cli as _cli_mod
+    import collatz_analysis.cs_cegar_redteam as _rt_mod
+    import collatz_analysis.formal_proofs as _fp_mod
+
+    state = getattr(_ca_pkg, "_SHARED_TEST_RUNTIME_CACHE", None)
+    if state is None:
+        cli_snap = tuple(
+            (k, v)
+            for k, v in _cli_mod.__dict__.items()
+            if callable(v) and not k.startswith("__")
+        )
+        fp_snap = tuple(
+            (k, v)
+            for k, v in _fp_mod.__dict__.items()
+            if callable(v) and not k.startswith("__")
+        )
+        wave_snap = tuple(
+            (f"run_wave{idx}_whole_space_campaign", getattr(_rt_mod, f"run_wave{idx}_whole_space_campaign"))
+            for idx in range(4, 21)
+        )
+        state = {
+            "cli_dp50": None,
+            "suite_report": None,
+            "prewave_memo": {},
+            "cli_snap": cli_snap,
+            "fp_snap": fp_snap,
+            "wave_snap": wave_snap,
+        }
+        setattr(_ca_pkg, "_SHARED_TEST_RUNTIME_CACHE", state)
+    return state
+
+
+def _is_full_suite_unmocked() -> bool:
+    import collatz_analysis.cli as _cli_mod
+    import collatz_analysis.cs_cegar_redteam as _rt_mod
+    import collatz_analysis.formal_proofs as _fp_mod
+
+    state = _shared_test_runtime_state()
+    if not _fp_mod._is_lean_exec_unmocked() or not _rt_mod._are_redteam_callees_unpatched():
+        return False
+    for k, v in state["cli_snap"]:  # type: ignore[attr-defined]
+        if _cli_mod.__dict__.get(k) is not v:
+            return False
+    for k, v in state["fp_snap"]:  # type: ignore[attr-defined]
+        if _fp_mod.__dict__.get(k) is not v:
+            return False
+    for k, v in state["wave_snap"]:  # type: ignore[attr-defined]
+        if _rt_mod.__dict__.get(k) is not v:
+            return False
+    return True
+
+
+def _get_cached_cli_summary_dp50(
+    cli_fn: Callable[[Optional[Sequence[str]]], int],
+) -> Tuple[int, str]:
+    from collatz_analysis.cli import main as _real_cli_main
+
+    if cli_fn is not _real_cli_main or not _is_full_suite_unmocked():
+        buf_custom = io.StringIO()
+        with contextlib.redirect_stdout(buf_custom):
+            rc_custom = cli_fn(["--summary", "--dp-depth", "50"])
+        return rc_custom, buf_custom.getvalue()
+    state = _shared_test_runtime_state()
+    cached = state["cli_dp50"]
+    if cached is None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_fn(["--summary", "--dp-depth", "50"])
+        cached = (rc, buf.getvalue())
+        if rc == 0 and _is_full_suite_unmocked():
+            state["cli_dp50"] = cached
+    return cached  # type: ignore[return-value]
+
+
+def _get_cached_full_proof_suite_report(
+    report_fn: Callable[[], Dict[str, object]],
+) -> Dict[str, object]:
+    from collatz_analysis.formal_proofs import (
+        generate_full_proof_suite_report as _real_report_fn,
+    )
+
+    if report_fn is not _real_report_fn or not _is_full_suite_unmocked():
+        return report_fn()
+    state = _shared_test_runtime_state()
+    cached = state["suite_report"]
+    if cached is None:
+        fresh = report_fn()
+        if _is_full_suite_unmocked():
+            state["suite_report"] = copy.deepcopy(fresh)
+        return copy.deepcopy(fresh)
+    return copy.deepcopy(cached)  # type: ignore[return-value]
+
+
+@contextlib.contextmanager
+def _fast_unrelated_cli_theorems():
+    """
+    Memoize deterministic pre-Wave-4 theorem verifiers during mocked CLI exit-gate
+    tests (`rc_fail` / `rc_nolean`) so `cli.main` executes its real formatting and
+    `summary_ok` exit-code gate on real pre-Wave-4 outputs without re-running slow
+    unrelated Hensel/S-integer/5-adic searches on every wave's mocked failure check.
+    """
+    import collatz_analysis.boost_mechanisms as bm_mod
+    import collatz_analysis.cli as cli_mod
+    import collatz_analysis.cs_cegar_redteam as rt_mod
+    import collatz_analysis.cs_forest_transfer as cft_mod
+    import collatz_analysis.cs_sat_lyapunov as csl_mod
+
+    prewave_memo = _shared_test_runtime_state()["prewave_memo"]
+    assert isinstance(prewave_memo, dict)
+    targets = (
+        (cli_mod, "verify_beatty_sturmian_characterization"),
+        (cli_mod, "analyze_tao_syracuse_mixing"),
+        (cli_mod, "prove_surviving_diamond_threshold_k34"),
+        (cli_mod, "compute_contractive_coalescence_sieve"),
+        (cli_mod, "prove_2cycle_nonexistence_up_to_weight"),
+        (cli_mod, "self_certify_garner_bootstrap"),
+        (cli_mod, "prove_unconditional_mcycle_nonexistence"),
+        (cli_mod, "prove_m92_nonexistence_hensel_certificate"),
+        (cli_mod, "compute_brox_effective_finiteness_bounds"),
+        (cli_mod, "classify_s_integer_1cycles_z_inv_30"),
+        (cli_mod, "verify_cantor_cone_rigidity_and_uncertainty"),
+        (cli_mod, "prove_multistep_hensel_mcycle_nonexistence"),
+        (cli_mod, "classify_all_z_2cycles_and_3cycles"),
+        (cli_mod, "classify_s_integer_2cycles_z_inv_30"),
+        (cli_mod, "classify_5adic_unit_cycle_denominators"),
+        (cli_mod, "verify_minimal_divergent_coalescence_obstruction"),
+        (bm_mod, "verify_boost_three_line_counter_model_matrix"),
+        (bm_mod, "verify_next_tier_boost_counter_model_matrix"),
+        (cft_mod, "verify_all_weight_primitive_root_and_exact_division"),
+        (cft_mod, "verify_wave3_one_generator_bijection_and_range_equivalence"),
+        (csl_mod, "compute_sieved_survival_counts"),
+    )
+
+    def _make_memo_wrapper(orig_fn, tag: str):
+        @wraps(orig_fn)
+        def _inner(*args, **kwargs):
+            arg_key = rt_mod._make_strict_memo_atom(args)
+            kw_key = (
+                tuple((k, rt_mod._make_strict_memo_atom(v)) for k, v in sorted(kwargs.items()))
+                if kwargs
+                else ()
+            )
+            key = (tag, arg_key, kw_key)
+            if key not in prewave_memo:
+                prewave_memo[key] = copy.deepcopy(orig_fn(*args, **kwargs))
+            return copy.deepcopy(prewave_memo[key])
+
+        return _inner
+
+    with contextlib.ExitStack() as stack:
+        for mod_obj, attr_name in targets:
+            orig = getattr(mod_obj, attr_name)
+            wrapped = _make_memo_wrapper(orig, f"{mod_obj.__name__}.{attr_name}")
+            setattr(wrapped, "_orig_memo_target", orig)
+            stack.enter_context(
+                mock.patch.object(
+                    mod_obj,
+                    attr_name,
+                    new=wrapped,
+                )
+            )
+        yield
 
 from collatz_analysis.boost_mechanisms import is_surviving_mod1296_class
 from collatz_analysis.cs_cegar_redteam import (
@@ -1213,11 +1384,8 @@ class TestWave5WholeSpaceCampaign(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
 
         # 3. Full --summary run includes both Wave 4 and Wave 5 Whole-Space Proof Loop sections
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertEqual(out.count("Depth k =  50:"), 1)
         self.assertIn("[Wave 4 Whole-Space Proof Loop]", out)
         self.assertIn("[Wave 5 Whole-Space Proof Loop]", out)
@@ -1246,7 +1414,7 @@ class TestWave5WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
 
         buf_nolean = io.StringIO()
-        with mock.patch(
+        with _fast_unrelated_cli_theorems(), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
         ), contextlib.redirect_stdout(buf_nolean):
@@ -1296,7 +1464,7 @@ class TestWave5WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("T_diamond2=False", buf_fail.getvalue())
@@ -1668,11 +1836,8 @@ class TestWave6WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 6 Whole-Space Proof Loop]", out)
         self.assertIn("A=True (deg-surv=0), zero-diag/spiral=True, T_diamond3=True", out)
         self.assertIn("Laurent=True, 2-blk-lock=True, rays/11+16/sparse=True", out)
@@ -1723,7 +1888,7 @@ class TestWave6WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("T_diamond3=False", buf_fail.getvalue())
@@ -2109,11 +2274,8 @@ class TestWave7WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 7 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("2D/3D-HW=True, T_diamond4=True, Markov/L2=True", out)
@@ -2165,7 +2327,7 @@ class TestWave7WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False", buf_fail.getvalue())
@@ -2644,11 +2806,8 @@ class TestWave8WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 8 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond5=True, D=True", out)
@@ -2701,7 +2860,7 @@ class TestWave8WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False", buf_fail.getvalue())
@@ -3192,11 +3351,8 @@ class TestWave9WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 9 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond6=True, D=True", out)
@@ -3251,7 +3407,7 @@ class TestWave9WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False", buf_fail.getvalue())
@@ -3349,7 +3505,7 @@ class TestWave10WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["dyadic_window_envelope_and_unique_shift_pinning_verified"])
         self.assertTrue(fd["dyadic_window_occupancy_and_diagonal_l2_energy_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave10_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave10_whole_space_campaign"]["passed"])
 
@@ -3760,11 +3916,8 @@ class TestWave10WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 10 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond7=True, D=True", out)
@@ -3820,7 +3973,7 @@ class TestWave10WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -3919,7 +4072,7 @@ class TestWave11WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["dyadic_supercritical_shift_multiplicity_verified"])
         self.assertTrue(fd["surviving_window_leaves_mod162_and_fiber_equidist_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave11_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave11_whole_space_campaign"]["passed"])
 
@@ -4495,11 +4648,8 @@ class TestWave11WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 11 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond8=True, D=True", out)
@@ -4555,7 +4705,7 @@ class TestWave11WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -4649,7 +4799,7 @@ class TestWave12WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["markov_mod486_surviving_leaves_and_fiber_equidist_verified"])
         self.assertTrue(fd["equal_shift_carry_spread_and_summed_occupancy_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave12_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave12_whole_space_campaign"]["passed"])
 
@@ -5109,11 +5259,8 @@ class TestWave12WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 12 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond9=True, D=True", out)
@@ -5162,7 +5309,7 @@ class TestWave12WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -5252,7 +5399,7 @@ class TestWave13WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["len10_automatic_weight7_and_mod1458_fiber_verified"])
         self.assertTrue(fd["dyadic_m5_gap_and_constructive_lower_bound_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave13_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave13_whole_space_campaign"]["passed"])
 
@@ -5765,11 +5912,8 @@ class TestWave13WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 13 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond10=True, D=True", out)
@@ -5819,7 +5963,7 @@ class TestWave13WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -5907,7 +6051,7 @@ class TestWave14WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["markov_mod4374_and_22_plus_5_prefix_dichotomy_verified"])
         self.assertTrue(fd["three_zero_run_quadratic_dyadic_occupancy_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave14_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave14_whole_space_campaign"]["passed"])
 
@@ -6412,11 +6556,8 @@ class TestWave14WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 14 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond11=True, D=True", out)
@@ -6465,7 +6606,7 @@ class TestWave14WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -6553,7 +6694,7 @@ class TestWave15WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["markov_mod13122_and_prefix8_weight9_dichotomy_verified"])
         self.assertTrue(fd["arbitrary_degree_polynomial_dyadic_occupancy_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave15_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave15_whole_space_campaign"]["passed"])
 
@@ -7063,11 +7204,8 @@ class TestWave15WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 15 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond12=True, D=True", out)
@@ -7116,7 +7254,7 @@ class TestWave15WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -7205,7 +7343,7 @@ class TestWave16WholeSpaceCampaign(unittest.TestCase):
         self.assertTrue(fd["markov_mod39366_and_prefix1_weight10_quadripartition_verified"])
         self.assertTrue(fd["compressed_exponential_dyadic_occupancy_verified"])
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave16_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave16_whole_space_campaign"]["passed"])
 
@@ -7815,11 +7953,8 @@ class TestWave16WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 16 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond13=True, D=True", out)
@@ -7868,7 +8003,7 @@ class TestWave16WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -7988,7 +8123,7 @@ class TestWave17WholeSpaceCampaign(unittest.TestCase):
         self.assertEqual(cousin_diamond14_step_q6(1), 2)
         self.assertEqual(len(choose_two_step_ternary_carry_27(1, 0, 0)), 2)
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave17_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave17_whole_space_campaign"]["passed"])
 
@@ -8725,11 +8860,8 @@ class TestWave17WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 17 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond14=True, D=True", out)
@@ -8778,7 +8910,7 @@ class TestWave17WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -8894,7 +9026,7 @@ class TestWave18WholeSpaceCampaign(unittest.TestCase):
         self.assertEqual(len(choose_four_step_ternary_carry_243(1, 0, 0)), 4)
         self.assertEqual(len(choose_bottom_4bit_collision_531441(0)), 4)
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave18_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave18_whole_space_campaign"]["passed"])
 
@@ -9639,11 +9771,8 @@ class TestWave18WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 18 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond15=True, D=True", out)
@@ -9694,7 +9823,7 @@ class TestWave18WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
@@ -9770,7 +9899,7 @@ class TestWave19WholeSpaceCampaign(unittest.TestCase):
         self.assertEqual(len(choose_six_step_ternary_carry_2187(1, 0, 0)), 6)
         self.assertEqual(len(choose_bottom_5bit_collision_1594323(0)), 5)
 
-        suite_rep = generate_full_proof_suite_report()
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
         self.assertIn("wave19_whole_space_campaign", suite_rep)
         self.assertTrue(suite_rep["wave19_whole_space_campaign"]["passed"])
 
@@ -10634,11 +10763,8 @@ class TestWave19WholeSpaceCampaign(unittest.TestCase):
         from unittest import mock
         from collatz_analysis.cli import main as cli_main
 
-        buf_sum = io.StringIO()
-        with contextlib.redirect_stdout(buf_sum):
-            rc_sum = cli_main(["--summary", "--dp-depth", "50"])
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
         self.assertEqual(rc_sum, 0)
-        out = buf_sum.getvalue()
         self.assertIn("[Wave 19 Whole-Space Proof Loop]", out)
         self.assertIn("A=True, B=True", out)
         self.assertIn("C=True, T_diamond16=True, D=True", out)
@@ -10689,11 +10815,1195 @@ class TestWave19WholeSpaceCampaign(unittest.TestCase):
         ), mock.patch(
             "collatz_analysis.cli.verify_lean4_kernel_proofs",
             return_value={"lean_available": False, "static_hygiene_clean": True},
-        ), contextlib.redirect_stdout(buf_fail):
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
             rc_fail = cli_main(["--summary", "--dp-depth", "10"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("A=False, B=False", buf_fail.getvalue())
         self.assertIn("C=False, T_diamond16=False, D=False", buf_fail.getvalue())
+
+
+class TestWave20WholeSpaceCampaign(unittest.TestCase):
+    """Wave 20 whole-space proof campaign, witness-bank red-team, Lean 4 kernel, and CLI gates."""
+
+    def test_wave20_exports_and_whole_space_campaign_gates(self) -> None:
+        from collatz_analysis import (
+            audit_w20_front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k,
+            audit_w20_front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox,
+            audit_w20_front_c_complete_5gram_debruijn_exp_and_diamond17,
+            audit_w20_front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy,
+            binary_five_grams,
+            choose_bottom_6bit_collision_4782969,
+            choose_seven_step_ternary_carry_6561,
+            cousin_diamond17_block_return,
+            cousin_diamond17_step_int,
+            cousin_diamond17_step_q6,
+            generate_full_proof_suite_report,
+            is_diamond17_cone18,
+            run_wave20_whole_space_campaign,
+        )
+
+        w20 = run_wave20_whole_space_campaign()
+        self.assertTrue(w20["passed"])
+        self.assertEqual(w20["verdict"], "REDTEAM-PASSED")
+        self.assertTrue(w20["universality_gate_passed"])
+        self.assertGreaterEqual(w20["witness_bank_total_entries"], 167)
+        self.assertGreaterEqual(w20["witness_bank_falsified_count"], 72)
+        self.assertTrue(w20["witness_bank_ground_truth_verified"])
+
+        fa = audit_w20_front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k()
+        self.assertTrue(fa["c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified"])
+        self.assertTrue(fa["simultaneous_full_nonblocktri_3d_4d_farkas_verified"])
+        self.assertTrue(fa["dp2_no_1_35_cycles_and_alt_k_spike_exclusions_verified"])
+
+        fb = audit_w20_front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox()
+        self.assertTrue(fb["laurent_16x16_t4u4_u6_to_9_and_tropical_2adic_3adic_verified"])
+        self.assertTrue(fb["laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_verified"])
+        self.assertTrue(fb["alt_k_spike_multiprime_hensel_brox_and_9block_verified"])
+
+        fc = audit_w20_front_c_complete_5gram_debruijn_exp_and_diamond17()
+        self.assertTrue(fc["five_gram_debruijn_syzygies_and_16_periodic_families_verified"])
+        self.assertTrue(fc["cousin_diamond17_outside_cones4to18_descent_verified"])
+        self.assertTrue(fc["cousin_diamond17_cone18_15tier_cascade_verified"])
+        self.assertTrue(fc["cousin_diamond17_hensel_inv_and_int_q6_verified"])
+        self.assertTrue(fc["cousin_diamond17_countermodels_verified"])
+
+        fd = audit_w20_front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy()
+        self.assertTrue(fd["markov_mod3188646_and_mod8192_prefix432_lift_verified"])
+        self.assertTrue(fd["all216_len12_escapes_verified"])
+        self.assertTrue(fd["mod2187_and_mod6561_stalls_verified"])
+        self.assertTrue(fd["sub125_6bit_collision_rate_7_over_26_exponential_occupancy_verified"])
+        self.assertLessEqual(fd["sub125_min_m0"], 125)
+        self.assertEqual(fd["sub125_min_m0"], 124)
+        self.assertEqual(fd["sub125_rate_num"], 7)
+        self.assertEqual(fd["sub125_rate_den"], 26)
+        self.assertGreater(fd["sub125_rate_num"] * 4, fd["sub125_rate_den"])
+
+        # Sanity-check imported callables directly
+        self.assertEqual(binary_five_grams(15), (0,) * 32)
+        self.assertEqual(binary_five_grams(16), (0,) * 16 + (1,) + (0,) * 15)
+        self.assertTrue(is_diamond17_cone18(221_360_928_240_191_817_869))
+        self.assertEqual(cousin_diamond17_step_int(221_360_928_240_191_817_869), 83_010_348_090_071_931_701)
+        self.assertEqual(cousin_diamond17_block_return(221_360_928_240_191_817_869), (32, 1))
+        self.assertEqual(cousin_diamond17_block_return(13_835_057_410_959_362_189), (34, 1))
+        self.assertEqual(cousin_diamond17_step_q6(1), 2)
+        self.assertEqual(len(choose_seven_step_ternary_carry_6561(1, 0, 0)), 7)
+        self.assertEqual(len(choose_bottom_6bit_collision_4782969(0)), 6)
+
+        suite_rep = _get_cached_full_proof_suite_report(generate_full_proof_suite_report)
+        self.assertIn("wave20_whole_space_campaign", suite_rep)
+        self.assertTrue(suite_rep["wave20_whole_space_campaign"]["passed"])
+
+    def test_wave20_edge_cases_error_paths_and_witness_corruption(self) -> None:
+        import copy
+        from fractions import Fraction
+        import json
+        import math
+        import tempfile
+        from collatz_analysis.cs_cegar_redteam import (
+            _dynamic_pred_balanced_9block_seven_pivot_or_het_nonhensel_brox,
+            _dynamic_pred_c39_w19_farkas_covers_full_nonblocktri_or_quadratic_norm,
+            _dynamic_pred_five_gram_and_17var_debruijn_preimage_weight,
+            _dynamic_pred_laurent_12x12_mod243_covers_ray_5_34,
+            _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4,
+            _dynamic_pred_m1_no_one_block_31_to_35_odd_step_cycles,
+            _dynamic_pred_phi2_on_cousin_diamond17_outside_cones4to17,
+            binary_alt_transitions,
+            binary_five_grams,
+            binary_four_grams,
+            binary_three_grams,
+            choose_bottom_6bit_collision_4782969,
+            choose_seven_step_ternary_carry_6561,
+            cousin_diamond2_phi,
+            cousin_diamond16_step_q6,
+            cousin_diamond17_block_return,
+            cousin_diamond17_step_int,
+            cousin_diamond17_step_q6,
+            evaluate_hypothesis_against_witness_bank,
+            is_diamond16_cone17,
+            is_diamond17_cone18,
+            laurent_twobase_12x12_t4u3_det_matrix,
+            laurent_twobase_16x16_t4u4_det_matrix,
+            load_witness_bank,
+            verify_witness_bank_ground_truth,
+        )
+
+        # 1. Binary 5-gram De Bruijn vertex-flow syzygies, boundary inputs (0..530), & error paths
+        for small_n in range(16):
+            self.assertEqual(binary_five_grams(small_n), (0,) * 32)
+        for p16 in range(16, 32):
+            expected_32 = tuple(1 if idx == p16 else 0 for idx in range(32))
+            self.assertEqual(binary_five_grams(p16), expected_32)
+        for n_chk in range(16, 530):
+            l_c = n_chk.bit_length()
+            g4 = binary_four_grams(n_chk)
+            g5 = binary_five_grams(n_chk)
+            lsb4 = n_chk & 15
+            msb4 = n_chk >> (l_c - 4)
+            self.assertEqual(sum(g5) + 4, l_c)
+            for v4 in range(16):
+                self.assertEqual(g5[2 * v4] + g5[2 * v4 + 1] + (1 if lsb4 == v4 else 0), g4[v4])
+                self.assertEqual(g5[v4] + g5[16 + v4] + (1 if msb4 == v4 else 0), g4[v4])
+        # Pure 5-gram separations: 311 -> 467 (even 934) & 2-step Syracuse 3131 -> 4697 -> 3523
+        g3_311, g3_467 = binary_three_grams(311), binary_three_grams(467)
+        g4_311, g4_467 = binary_four_grams(311), binary_four_grams(467)
+        self.assertEqual(
+            (311 .bit_length(), 311 .bit_count(), binary_alt_transitions(311), g3_311[1], g3_311[7], g4_311[0], g4_311[3], g4_311[5], g4_311[15]),
+            (467 .bit_length(), 467 .bit_count(), binary_alt_transitions(467), g3_467[1], g3_467[7], g4_467[0], g4_467[3], g4_467[5], g4_467[15]),
+        )
+        self.assertNotEqual(binary_five_grams(311), binary_five_grams(467))
+        self.assertEqual(binary_four_grams(3131), binary_four_grams(3523))
+        self.assertNotEqual(binary_five_grams(3131), binary_five_grams(3523))
+        for bad_n in (-1, -16, True, False, 2.5, "16"):
+            with self.assertRaises(ValueError):
+                binary_five_grams(bad_n)  # type: ignore[arg-type]
+
+        # 2. Exhaustive spec & error-path checks on choose_seven_step_ternary_carry_6561 & choose_bottom_6bit_collision_4782969
+        sample_r6561 = [1, 2, 844, 1564, 2185, 2188, 5938, 6559, 6560]
+        for r6561 in sample_r6561:
+            for e4374 in (0, 1, 53, 2187, 4373):
+                sevens_128 = [choose_seven_step_ternary_carry_6561(r6561, e4374, sb) for sb in range(128)]
+                self.assertEqual(len(set(sevens_128)), 128)
+                for s1, s2, s3, s4, s5, s6, s7 in sevens_128:
+                    self.assertTrue(all(si >= 1 for si in (s1, s2, s3, s4, s5, s6, s7)))
+                    tot_s = s1 + s2 + s3 + s4 + s5 + s6 + s7
+                    self.assertGreaterEqual(tot_s, 15)
+                    self.assertLessEqual(tot_s, 26)
+                    s_val = (
+                        729
+                        + 243 * (1 << s7)
+                        + 81 * (1 << (s6 + s7))
+                        + 27 * (1 << (s5 + s6 + s7))
+                        + 9 * (1 << (s4 + s5 + s6 + s7))
+                        + 3 * (1 << (s3 + s4 + s5 + s6 + s7))
+                        + (1 << (tot_s - s1))
+                    )
+                    self.assertLessEqual(10935 + s_val, 5 * (1 << tot_s))
+                    cur_r, cur_e, cur_mod, cur_ord = r6561, e4374, 6561, 4374
+                    for s_i in (s1, s2, s3, s4, s5, s6, s7):
+                        cur_e = (cur_e - s_i) % cur_ord
+                        diff_m = (cur_r - pow(2, cur_e, cur_mod)) % cur_mod
+                        self.assertEqual(diff_m % 3, 0)
+                        cur_r = diff_m // 3
+                        cur_mod //= 3
+                        cur_ord = max(2, cur_ord // 3)
+                        self.assertNotEqual(cur_r % 3, 0)
+        for bad_r in (-1, 0, 3, 9, 2187, 6561, True, False, "1"):
+            with self.assertRaises(ValueError):
+                choose_seven_step_ternary_carry_6561(bad_r, 0, 0)  # type: ignore[arg-type]
+        for bad_e in (-1, 4374, True, False, 1.5):
+            with self.assertRaises(ValueError):
+                choose_seven_step_ternary_carry_6561(1, bad_e, 0)  # type: ignore[arg-type]
+        for bad_sb in (-1, 128, True, False, "0"):
+            with self.assertRaises(ValueError):
+                choose_seven_step_ternary_carry_6561(1, 0, bad_sb)  # type: ignore[arg-type]
+
+        for k_chk in (0, 1, 26, 27, 28, 123_456, 1_594_323, 3_188_645):
+            e6_b, e5_b, e4_b, e3_b, e2_b, e1_b = choose_bottom_6bit_collision_4782969(k_chk)
+            self.assertGreaterEqual(e6_b, 9)
+            self.assertLess(e6_b, e5_b)
+            self.assertLess(e5_b, e4_b)
+            self.assertLess(e4_b, e3_b)
+            self.assertLess(e3_b, e2_b)
+            self.assertLess(e2_b, e1_b)
+            self.assertLessEqual(e1_b, 91)
+            self.assertEqual(
+                (
+                    pow(2, e1_b, 4_782_969)
+                    + 3 * pow(2, e2_b, 4_782_969)
+                    + 9 * pow(2, e3_b, 4_782_969)
+                    + 27 * pow(2, e4_b, 4_782_969)
+                    + 81 * pow(2, e5_b, 4_782_969)
+                    + 243 * pow(2, e6_b, 4_782_969)
+                )
+                % 4_782_969,
+                pow(2, k_chk, 4_782_969),
+            )
+        for bad_k14 in (-1, 3_188_646, True, False, "1"):
+            with self.assertRaises(ValueError):
+                choose_bottom_6bit_collision_4782969(bad_k14)  # type: ignore[arg-type]
+
+        # 3. 16x16 (T=4, U=4) global u=6..9 + tropical valuation locks & 12x12 (T=4, U=3) u=10..13 + mod 729 ray (5, 34)
+        for u_hi in range(6, 10):
+            self.assertNotEqual(laurent_twobase_16x16_t4u4_det_matrix(1, 4, u_hi), 0)
+            self.assertNotEqual(laurent_twobase_16x16_t4u4_det_matrix(3, 5, u_hi), 0)
+        d16_35_u1 = laurent_twobase_16x16_t4u4_det_matrix(3, 5, 1)
+        self.assertEqual((d16_35_u1 - (1 << 16) * (3**36) * (5**24)) % (1 << 17), 0)
+        self.assertEqual((d16_35_u1 - (1 << 36) * (3**16) * (3**24)) % (3**17), 0)
+        for u_12 in range(10, 14):
+            self.assertNotEqual(laurent_twobase_12x12_t4u3_det_matrix(5, 34, u_12), 0)
+        qu17_5_34 = ((1 << 17) - 1) * 34 * 34 + 3 * ((1 << 17) + 1) * 5 * 34 + 2 * ((1 << 17) - 1) * 5 * 5
+        self.assertEqual(qu17_5_34 % 243, 0)
+        self.assertEqual(qu17_5_34 % 729, 486)
+
+        # 4. Boundary & 15-tier /8 cascade checks for T_diamond17 and Cone 18
+        min_c18 = 13_835_057_410_959_362_189  # 2^62 * 3 - 644322801523
+        full_c18 = 221_360_928_240_191_817_869  # 2^66 * 3 - 644322801523
+        self.assertFalse(is_diamond17_cone18(27_670_115_868_943_276_853))
+        self.assertFalse(is_diamond17_cone18(4_611_685_374_104_586_381 - 1))
+        self.assertTrue(is_diamond17_cone18(min_c18))
+        self.assertFalse(is_diamond17_cone18((1 << 62) * 15 - 644_322_801_523))  # coprime23 == 5 != 1
+        self.assertFalse(is_diamond17_cone18((1 << 62) * 1 - 644_322_801_523))  # x % 3 == 0 != 2
+        y_c17 = cousin_diamond17_step_int(full_c18)
+        self.assertEqual(y_c17, 83_010_348_090_071_931_701)
+        self.assertTrue(is_diamond16_cone17(y_c17))
+        self.assertGreater(cousin_diamond2_phi(y_c17), cousin_diamond2_phi(full_c18))
+        self.assertEqual(cousin_diamond17_block_return(full_c18), (32, 1))
+        self.assertEqual(cousin_diamond17_block_return(min_c18), (34, 1))
+        self.assertEqual(cousin_diamond17_block_return(1), (0, 1))
+        self.assertEqual(cousin_diamond17_block_return(2), (1, 1))
+        self.assertEqual(cousin_diamond17_block_return(3), (1, 5))
+        self.assertEqual(cousin_diamond17_step_int(-1), -1)
+        self.assertEqual(cousin_diamond17_step_int(-5), -7)
+        cyc_7x1 = [5]
+        for _ in range(5):
+            cyc_7x1.append(cousin_diamond17_step_int(cyc_7x1[-1], q=7))
+        self.assertEqual(cyc_7x1, [5, 18, 9, 32, 10, 5])
+
+        cyc_1_7 = [Fraction(1, 7)]
+        for _ in range(5):
+            cyc_1_7.append(cousin_diamond17_step_q6(cyc_1_7[-1]))
+        self.assertEqual(cyc_1_7[5], Fraction(1, 7))
+        for den in (5, 7, 11, 13):
+            for num in (1, 19, min_c18, full_c18, full_c18 * den + 2):
+                f_q6 = Fraction(num, den)
+                if f_q6.denominator > 1:
+                    self.assertEqual(cousin_diamond17_step_q6(f_q6), cousin_diamond16_step_q6(f_q6))
+        for n_int in (1, 2, 3, 27, min_c18, full_c18):
+            self.assertEqual(cousin_diamond17_step_q6(Fraction(n_int, 1)), Fraction(cousin_diamond17_step_int(n_int), 1))
+
+        for bad_x in (True, False, 2.5, "221360928240191817869"):
+            with self.assertRaises(ValueError):
+                is_diamond17_cone18(bad_x)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                cousin_diamond17_step_int(bad_x)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                cousin_diamond17_step_q6(bad_x)  # type: ignore[arg-type]
+        for bad_mul in (1, 2, 4, -3, True):
+            with self.assertRaises(ValueError):
+                cousin_diamond17_step_int(7, q=bad_mul)  # type: ignore[arg-type]
+        for bad_pos in (0, -1, True):
+            with self.assertRaises(ValueError):
+                cousin_diamond17_block_return(bad_pos)  # type: ignore[arg-type]
+        for bad_frac in (Fraction(1, 2), Fraction(1, 3), Fraction(5, 6)):
+            with self.assertRaises(ValueError):
+                cousin_diamond17_step_q6(bad_frac)
+
+        # 5. Synthetic witness-bank check across ALL 7 Wave 20 dynamic predicates (proving zero hardcoded IDs)
+        base_bank = load_witness_bank()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            synth_bank = copy.deepcopy(base_bank)
+            synth_bank["falsified_hypotheses"] = []
+            n5_syn = 18_871
+            m5_syn = 28_307
+            self.assertEqual((3 * n5_syn + 1) // 2, m5_syn)
+            self.assertEqual(m5_syn % 3, 2)
+            gs3_s, gm3_s = binary_three_grams(n5_syn), binary_three_grams(m5_syn)
+            gs4_s, gm4_s = binary_four_grams(n5_syn), binary_four_grams(m5_syn)
+            self.assertEqual(
+                (n5_syn.bit_length(), n5_syn.bit_count(), binary_alt_transitions(n5_syn),
+                 gs3_s[1], gs3_s[7], gs4_s[0], gs4_s[3], gs4_s[5], gs4_s[15]),
+                (m5_syn.bit_length(), m5_syn.bit_count(), binary_alt_transitions(m5_syn),
+                 gm3_s[1], gm3_s[7], gm4_s[0], gm4_s[3], gm4_s[5], gm4_s[15]),
+            )
+            self.assertGreater(binary_five_grams(n5_syn)[13], binary_five_grams(m5_syn)[13])
+
+            synth_bank["domains"]["z_pos_high_glide"] = [
+                {
+                    "witness_id": "SYNTH_C39_FULL_NB_K5_ESCAPE",
+                    "seed": 27,
+                    "c39_full_nonblocktri_topleft_val": 5,
+                    "c39_3d_full_nonblocktri_strict_rules": 39,
+                    "c78_3d_full_nonblocktri_strict_rules": 78,
+                    "c39_4d_full_nonblocktri_strict_rules": 39,
+                    "c78_4d_full_nonblocktri_strict_rules": 78,
+                    "c39_w19_3d_farkas_max_pos_excess": 9,
+                    "c39_w19_4d_farkas_max_pos_excess": 6,
+                    "c39_parikh_quadratic_strict_rules": 0,
+                    "kills_mechanisms": ["c39_full_nb"],
+                },
+                {
+                    "witness_id": "SYNTH_5GRAM_PURE_18871_TO_28307",
+                    "seed": n5_syn,
+                    "next_compressed": m5_syn,
+                    "preimage_5gram_even_sibling": 2 * m5_syn,
+                    "kills_mechanisms": ["5gram_debruijn"],
+                },
+                {
+                    "witness_id": "SYNTH_D17_CONE18_K70_M1",
+                    "seed": 3 * (1 << 70) - 644_322_801_523,
+                    "cousin_diamond17_next": (9 * (1 << 70) - 3 * 644_322_801_523 + 1) // 8,
+                    "kills_mechanisms": ["phi2_on_diamond17"],
+                },
+                {
+                    "witness_id": "SYNTH_ALLONES12_ESCAPE_AND_MOD6561",
+                    "core_word": [1] * 12 + [0] * 44 + [1],
+                    "q_index": 0,
+                    "allones12_prefix_weight12": 12,
+                    "dyadic_mod2187_span18_min_tuples": 5,
+                    "dyadic_mod2187_span23_min_tuples": 60,
+                    "dyadic_mod6561_span25_min_tuples": 88,
+                    "kills_mechanisms": ["allones12_w14"],
+                },
+            ]
+            synth_bank["domains"]["m1_q2_pos"] = [
+                {
+                    "witness_id": "SYNTH_M1_32STEP_ONE_BLOCK_CYCLE",
+                    "numerator": (3**32) - (2**32),
+                    "denominator": (2**51) - (3**32),
+                    "period_k": 51,
+                    "weight_w": 32,
+                    "m_blocks": 1,
+                    "parity_vector": [1] * 32 + [0] * 19,
+                    "kills_mechanisms": ["m1_32cyc"],
+                },
+                {
+                    "witness_id": "SYNTH_BALANCED_9BLOCK_17_2X8_76",
+                    "balanced_9block_params": [[17, 2]] * 8 + [[17, 76]],
+                    "kills_mechanisms": ["bal9_brox"],
+                },
+            ]
+            synth_bank["domains"]["log2_3_convergents"] = [
+                {
+                    "witness_id": "SYNTH_LAURENT_12X12_RAY_5_34_MOD243",
+                    "W": 5,
+                    "K": 34,
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243": 0,
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729": 486,
+                    "kills_mechanisms": ["laur12_mod243"],
+                }
+            ]
+            synth_p = Path(tmpdir) / "synth_w20.json"
+            synth_p.write_text(json.dumps(synth_bank), encoding="utf-8")
+
+            g1 = evaluate_hypothesis_against_witness_bank(
+                "SynthC39FullNB", _dynamic_pred_c39_w19_farkas_covers_full_nonblocktri_or_quadratic_norm,
+                domains=("z_pos_high_glide",), bank_path=synth_p,
+            )
+            self.assertEqual(g1["minimal_failure"], ("z_pos_high_glide", "SYNTH_C39_FULL_NB_K5_ESCAPE"))
+            g2 = evaluate_hypothesis_against_witness_bank(
+                "Synth5Gram", _dynamic_pred_five_gram_and_17var_debruijn_preimage_weight,
+                domains=("z_pos_high_glide",), bank_path=synth_p,
+            )
+            self.assertEqual(g2["minimal_failure"], ("z_pos_high_glide", "SYNTH_5GRAM_PURE_18871_TO_28307"))
+            g3 = evaluate_hypothesis_against_witness_bank(
+                "SynthD17", _dynamic_pred_phi2_on_cousin_diamond17_outside_cones4to17,
+                domains=("z_pos_high_glide",), bank_path=synth_p,
+            )
+            self.assertEqual(g3["minimal_failure"], ("z_pos_high_glide", "SYNTH_D17_CONE18_K70_M1"))
+            g4 = evaluate_hypothesis_against_witness_bank(
+                "SynthAllOnes12W14", _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4,
+                domains=("z_pos_high_glide",), bank_path=synth_p,
+            )
+            self.assertEqual(g4["minimal_failure"], ("z_pos_high_glide", "SYNTH_ALLONES12_ESCAPE_AND_MOD6561"))
+            g5 = evaluate_hypothesis_against_witness_bank(
+                "SynthM132Cyc", _dynamic_pred_m1_no_one_block_31_to_35_odd_step_cycles,
+                domains=("m1_q2_pos",), bank_path=synth_p,
+            )
+            self.assertEqual(g5["minimal_failure"], ("m1_q2_pos", "SYNTH_M1_32STEP_ONE_BLOCK_CYCLE"))
+            g6 = evaluate_hypothesis_against_witness_bank(
+                "SynthBal9Brox", _dynamic_pred_balanced_9block_seven_pivot_or_het_nonhensel_brox,
+                domains=("m1_q2_pos",), bank_path=synth_p,
+            )
+            self.assertEqual(g6["minimal_failure"], ("m1_q2_pos", "SYNTH_BALANCED_9BLOCK_17_2X8_76"))
+            g7 = evaluate_hypothesis_against_witness_bank(
+                "SynthLaur12Mod243", _dynamic_pred_laurent_12x12_mod243_covers_ray_5_34,
+                domains=("log2_3_convergents",), bank_path=synth_p,
+            )
+            self.assertEqual(g7["minimal_failure"], ("log2_3_convergents", "SYNTH_LAURENT_12X12_RAY_5_34_MOD243"))
+
+            self.assertFalse(
+                _dynamic_pred_balanced_9block_seven_pivot_or_het_nonhensel_brox(
+                    "m1_q2_pos",
+                    {
+                        "het_multispike_9block_params": [
+                            [4, 2], [4, 2], [8, 8], [4, 2], [4, 2], [3, 2], [5, 2], [4, 2], [5, 2]
+                        ]
+                    },
+                )
+            )
+
+            # 6. Verify primary ground-truth corruption detection across ALL 10 new Wave 20 witnesses
+            corruptions = [
+                ("z_pos_high_glide", "ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK", "c39_3d_full_nonblocktri_strict_rules", 38),
+                ("z_pos_high_glide", "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2", "preimage_5gram_even_sibling", 932),
+                ("z_pos_high_glide", "ZPOS_COUSIN_DIAMOND17_CONE18_221360928240191817869_JUMP", "cousin_diamond17_steps_to_1", 31),
+                ("z_pos_high_glide", "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS", "allones12_escape_parity_weight", 14),
+                ("m1_q2_pos", "M1_DP2_34CYCLE_3335432903959477_OVER_267443361963083", "weight_w", 33),
+                ("m1_q2_pos", "M1_BALANCED_9BLOCK_SEVEN_PIVOT_ESCAPE", "balanced_9block_h0", 999),
+                ("m1_q2_pos", "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE", "het_multispike_9block_hensel_qmin", 3),
+                ("m1_q2_pos", "M1_COUSIN_DIAMOND17_1_OVER_7", "orbit", ["1/7", "5/7", "11/7", "20/7", "3/7"]),
+                ("m3_supercritical", "M3_COUSIN_DIAMOND17_7X1_CYCLE5", "orbit", [5, 18, 9, 32, 11]),
+                ("log2_3_convergents", "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34", "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729", 243),
+            ]
+            bad_b = copy.deepcopy(base_bank)
+            for dom, wid, field, bad_val in corruptions:
+                for item in bad_b["domains"][dom]:
+                    if item["witness_id"] == wid:
+                        item[field] = bad_val
+            bad_p = Path(tmpdir) / "corrupt_w20_all10.json"
+            bad_p.write_text(json.dumps(bad_b), encoding="utf-8")
+            chk = verify_witness_bank_ground_truth(bad_p)
+            self.assertFalse(chk["all_witnesses_ground_truth_verified"])
+            for _, wid, _, _ in corruptions:
+                self.assertIn(wid, chk["failed_witness_ids"], f"Missed corruption on {wid}")
+
+            # 7. Verify subtle secondary-field corruptions on Wave 20 witnesses
+            subtle_corruptions = [
+                ("z_pos_high_glide", "ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK", "c39_parikh_quadratic_strict_rules", 1),
+                ("z_pos_high_glide", "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2", "preimage_5gram_syr2_end", 3525),
+                ("z_pos_high_glide", "ZPOS_COUSIN_DIAMOND17_CONE18_221360928240191817869_JUMP", "cousin_diamond17_next", 83_010_348_090_071_931_699),
+                ("z_pos_high_glide", "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS", "dyadic_mod6561_span25_min_tuples", 128),
+                ("m1_q2_pos", "M1_BALANCED_9BLOCK_SEVEN_PIVOT_ESCAPE", "balanced_9block_eight_pivot_ub", 123),
+                ("m1_q2_pos", "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE", "het_multispike_9block_rot2_eight_pivot_ub", 456),
+                ("log2_3_convergents", "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34", "laurent_16x16_t4u4_u6_3_5_nonzero", False),
+            ]
+            bad_b2 = copy.deepcopy(base_bank)
+            for dom, wid, field, bad_val in subtle_corruptions:
+                for item in bad_b2["domains"][dom]:
+                    if item["witness_id"] == wid:
+                        item[field] = bad_val
+            bad_p2 = Path(tmpdir) / "corrupt_w20_subtle.json"
+            bad_p2.write_text(json.dumps(bad_b2), encoding="utf-8")
+            chk2 = verify_witness_bank_ground_truth(bad_p2)
+            self.assertFalse(chk2["all_witnesses_ground_truth_verified"])
+            for _, wid, _, _ in subtle_corruptions:
+                self.assertIn(wid, chk2["failed_witness_ids"], f"Missed subtle corruption on {wid}")
+
+            # 8. Verify bool-masquerading-as-int and partial-schema omissions are rejected
+            type_and_schema_corruptions = [
+                (
+                    "z_pos_high_glide",
+                    "ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK",
+                    {"c39_w19_4d_farkas_max_pos_excess": True},
+                    (),
+                ),
+                (
+                    "z_pos_high_glide",
+                    "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2",
+                    {"preimage_5gram_syr2_seed": False},
+                    (),
+                ),
+                (
+                    "m1_q2_pos",
+                    "M1_BALANCED_9BLOCK_SEVEN_PIVOT_ESCAPE",
+                    {},
+                    ("balanced_9block_eight_pivot_ub",),
+                ),
+                (
+                    "m1_q2_pos",
+                    "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE",
+                    {},
+                    ("het_multispike_9block_hensel_qmin",),
+                ),
+                (
+                    "z_pos_high_glide",
+                    "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS",
+                    {},
+                    ("dyadic_mod2187_span18_min_tuples",),
+                ),
+                (
+                    "m1_q2_pos",
+                    "M1_DP2_34CYCLE_3335432903959477_OVER_267443361963083",
+                    {},
+                    ("parity_vector",),
+                ),
+                (
+                    "log2_3_convergents",
+                    "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34",
+                    {"laurent_16x16_t4u4_u1_trop_2adic_17_divides": 1},
+                    (),
+                ),
+            ]
+            bad_b3 = copy.deepcopy(base_bank)
+            for dom, wid, updates, drop_keys in type_and_schema_corruptions:
+                for item in bad_b3["domains"][dom]:
+                    if item["witness_id"] == wid:
+                        item.update(updates)
+                        for dk in drop_keys:
+                            item.pop(dk, None)
+            bad_p3 = Path(tmpdir) / "corrupt_w20_types_and_partial.json"
+            bad_p3.write_text(json.dumps(bad_b3), encoding="utf-8")
+            chk3 = verify_witness_bank_ground_truth(bad_p3)
+            self.assertFalse(chk3["all_witnesses_ground_truth_verified"])
+            for _, wid, _, _ in type_and_schema_corruptions:
+                self.assertIn(wid, chk3["failed_witness_ids"], f"Missed type/schema corruption on {wid}")
+
+            # 9. Verify boundary/malformed-type corruptions return False cleanly without uncaught exceptions
+            boundary_batches = (
+                [
+                    ("z_pos_high_glide", "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS", {"core_word": []}),
+                    ("z_pos_high_glide", "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2", {"seed": "311"}),
+                    ("m1_q2_pos", "M1_COUSIN_DIAMOND17_1_OVER_7", {"denominator": 0}),
+                    ("m1_q2_pos", "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE", {"het_multispike_9block_params": []}),
+                    ("log2_3_convergents", "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34", {"K": -1}),
+                ],
+                [
+                    ("z_pos_high_glide", "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS", {"q_index": -1}),
+                    ("m1_q2_pos", "M1_COUSIN_DIAMOND17_1_OVER_7", {"x0": "1/3", "numerator": 1, "denominator": 3}),
+                    ("m1_q2_pos", "M1_DP2_34CYCLE_3335432903959477_OVER_267443361963083", {"parity_vector": "bad"}),
+                    ("m3_supercritical", "M3_COUSIN_DIAMOND17_7X1_CYCLE5", {"multiplier_q": 2}),
+                ],
+                [
+                    ("m1_q2_pos", "M1_COUSIN_DIAMOND17_1_OVER_7", {"orbit": ["1/0"]}),
+                    (
+                        "m1_q2_pos",
+                        "M1_BALANCED_9BLOCK_SEVEN_PIVOT_ESCAPE",
+                        {"balanced_9block_params": [[17, True]] + [[17, 2]] * 7 + [[17, 74]]},
+                    ),
+                ],
+            )
+            for idx_bc, batch_bc in enumerate(boundary_batches):
+                bad_bc = copy.deepcopy(base_bank)
+                for dom, wid, updates in batch_bc:
+                    for item in bad_bc["domains"][dom]:
+                        if item["witness_id"] == wid:
+                            item.update(updates)
+                bad_p_bc = Path(tmpdir) / f"corrupt_w20_boundary_{idx_bc}.json"
+                bad_p_bc.write_text(json.dumps(bad_bc), encoding="utf-8")
+                chk_bc = verify_witness_bank_ground_truth(bad_p_bc)
+                self.assertFalse(chk_bc["all_witnesses_ground_truth_verified"])
+                for _, wid, updates in batch_bc:
+                    self.assertIn(wid, chk_bc["failed_witness_ids"], f"Missing failed ID {wid} on {updates}")
+
+            # 10. Dynamic predicate positive, disjunct, and schema/ground-truth checks
+            esc_cw_13 = [1] * 12 + [0] * 44 + [1]
+            self.assertTrue(
+                _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4(
+                    "z_pos_high_glide",
+                    {
+                        "core_word": [1] * 12 + [0] * 9 + [1] + [0] * 38 + [1],
+                        "q_index": 0,
+                        "allones12_prefix_weight12": 12,
+                        "dyadic_mod2187_span18_min_tuples": 5,
+                        "dyadic_mod2187_span23_min_tuples": 60,
+                        "dyadic_mod6561_span25_min_tuples": 88,
+                    },
+                )
+            )
+            self.assertTrue(
+                _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4(
+                    "z_pos_high_glide",
+                    {
+                        "core_word": esc_cw_13,
+                        "q_index": 0,
+                        "allones12_prefix_weight12": 12,
+                        "dyadic_mod2187_span18_min_tuples": 5,
+                        "dyadic_mod2187_span23_min_tuples": 60,
+                        "dyadic_mod6561_span25_min_tuples": 128,
+                    },
+                )
+            )
+            for bad_m6561 in (True, 17):
+                self.assertTrue(
+                    _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4(
+                        "z_pos_high_glide",
+                        {
+                            "core_word": esc_cw_13,
+                            "q_index": 0,
+                            "allones12_prefix_weight12": 12,
+                            "dyadic_mod2187_span18_min_tuples": 5,
+                            "dyadic_mod2187_span23_min_tuples": 60,
+                            "dyadic_mod6561_span25_min_tuples": bad_m6561,
+                        },
+                    )
+                )
+            self.assertFalse(
+                _dynamic_pred_len12_prefix_forces_weight14_or_mod2187_mod6561_sub4(
+                    "z_pos_high_glide",
+                    {
+                        "core_word": esc_cw_13,
+                        "q_index": 0,
+                        "allones12_prefix_weight12": 12,
+                        "dyadic_mod2187_span18_min_tuples": 5,
+                        "dyadic_mod2187_span23_min_tuples": 60,
+                        "dyadic_mod6561_span25_min_tuples": 88,
+                    },
+                )
+            )
+            self.assertTrue(
+                _dynamic_pred_balanced_9block_seven_pivot_or_het_nonhensel_brox(
+                    "m1_q2_pos",
+                    {"balanced_9block_params": [[17, 2]] * 8 + [[17, 10]]},
+                )
+            )
+            for bad_ray_entry in (
+                {
+                    "W": -5,
+                    "K": -34,
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243": 0,
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729": 486,
+                },
+                {
+                    "W": 5,
+                    "K": 34,
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243": 0,
+                    "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729": 999,
+                },
+            ):
+                self.assertTrue(
+                    _dynamic_pred_laurent_12x12_mod243_covers_ray_5_34(
+                        "log2_3_convergents", bad_ray_entry
+                    )
+                )
+            self.assertFalse(
+                _dynamic_pred_laurent_12x12_mod243_covers_ray_5_34(
+                    "log2_3_convergents",
+                    {
+                        "W": 5,
+                        "K": 34,
+                        "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243": 0,
+                        "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729": 486,
+                    },
+                )
+            )
+            self.assertTrue(
+                _dynamic_pred_five_gram_and_17var_debruijn_preimage_weight(
+                    "z_pos_high_glide",
+                    {"seed": 311, "next_compressed": 467, "preimage_5gram_even_sibling": 999},
+                )
+            )
+            self.assertFalse(
+                _dynamic_pred_five_gram_and_17var_debruijn_preimage_weight(
+                    "z_pos_high_glide",
+                    {"seed": 311, "next_compressed": 467, "preimage_5gram_even_sibling": 934},
+                )
+            )
+
+        # 11. Concrete BigInt leaf check at sub-125 M_0 = 124 (rate 7/26 > 1/4): B=0 (M=124..127), B=1 (M=128, 2 leaves), B=7 (M=150, 128 leaves!)
+        for b_bits, m_low in ((0, 124), (0, 125), (0, 127), (1, 128), (7, 150)):
+            self.assertGreaterEqual(m_low, 124 + (26 * b_bits) // 7)
+            k7 = (b_bits + 6) // 7
+            w_low = 7 * k7 + 13
+            b0_low = (3**w_low).bit_length()
+            delta3_low = next(d_v for d_v in (3, 4, 5, 6) if ((b0_low + 1 + d_v) % 6) in (2, 4))
+            a_low = b0_low + delta3_low
+            q3_low = ((1 << (a_low + 1)) - 1) // 3
+            l_low = m_low - delta3_low
+            leaves_w20 = set()
+            for mask_low in range(1 << b_bits):
+                cur_mod = 3 ** (7 * k7 + 14)
+                e_cur = l_low - 1
+                r_cur = (q3_low * pow(2, e_cur, cur_mod)) % cur_mod
+                top_pos = []
+                m_tmp = mask_low
+                for _ in range(k7):
+                    s_tup = choose_seven_step_ternary_carry_6561(r_cur % 6561, e_cur % 4374, m_tmp & 127)
+                    m_tmp >>= 7
+                    for s_st in s_tup:
+                        e_cur -= s_st
+                        r_cur = ((r_cur - pow(2, e_cur, cur_mod)) % cur_mod) // 3
+                        cur_mod //= 3
+                        top_pos.append(e_cur)
+                self.assertEqual(cur_mod, 3**14)
+                rhs14_l = (r_cur - (729 * 1085 + 7 * (3**12))) % (3**14)
+                k_dl_l = 0 if (rhs14_l % 3) == 1 else 1
+                ord_l, mod_l = 2, 3
+                for _ in range(1, 14):
+                    mod_nl = mod_l * 3
+                    for dg_l in (0, 1, 2):
+                        if pow(2, k_dl_l + dg_l * ord_l, mod_nl) == (rhs14_l % mod_nl):
+                            k_dl_l += dg_l * ord_l
+                            break
+                    ord_l, mod_l = ord_l * 3, mod_nl
+                eb6, eb5, eb4, eb3, eb2, eb1 = choose_bottom_6bit_collision_4782969(k_dl_l)
+                self.assertLessEqual(eb1 + 1, e_cur)
+                asc_ones = [eb6, eb5, eb4, eb3, eb2, eb1] + list(reversed(top_pos)) + [l_low - 1]
+                self.assertEqual(len(asc_ones), w_low - 6)
+                c_low = (3 ** (w_low - 6)) * 1085 + sum(
+                    (3 ** (w_low - 7 - idx_o)) * (1 << exp_o) for idx_o, exp_o in enumerate(asc_ones)
+                )
+                num_low = (1 << (l_low + a_low)) - c_low
+                self.assertEqual(num_low % (3**w_low), 0)
+                y_low = num_low // (3**w_low)
+                self.assertGreaterEqual(y_low, 1 << m_low)
+                self.assertLess(y_low, 1 << (m_low + 1))
+                self.assertEqual(y_low % 512, 507)
+                self.assertEqual(y_low % 9, 7)
+                leaves_w20.add(y_low)
+            self.assertEqual(len(leaves_w20), 1 << b_bits)
+
+        # 12. Alternating-period k-spike all-k & all-m >= 4 (even 2-spike + odd 3-spike) Hensel 3227 * D squeeze
+        self.assertEqual(pow((3**29) * 7, -1, 512) * 7, 3227)
+        for m_all in range(4, 20):
+            k_chk = (m_all - 2) // 2
+            tails_m = [(9, 3 * k_chk + 12)] if (m_all % 2 == 0) else [(4, 3), (5, 3 * k_chk + 9)]
+            blks_alt = [(5, 3), (7, 3)] * k_chk + tails_m + [(29, 9)]
+            self.assertEqual(len(blks_alt), m_all)
+            w_tot = sum(b[0] for b in blks_alt)
+            k_tot = w_tot + sum(b[1] for b in blks_alt)
+            d_alt = (1 << k_tot) - (3**w_tot)
+            self.assertGreater(d_alt, 0)
+            self.assertEqual(math.gcd(7, d_alt), 1)
+            rot_sp = [blks_alt[-1]] + blks_alt[:-1]
+            ub_sp = 0
+            pk_j = 0
+            rw_j = w_tot
+            for idx_p in range(1 + 2 * k_chk):
+                bw_j, ba_j = rot_sp[idx_p]
+                rw_j -= bw_j
+                ub_sp += (1 << pk_j) * (3**rw_j) * ((1 << ba_j) - 1)
+                pk_j += bw_j + ba_j
+            w_tails = sum(t[0] for t in tails_m)
+            a_tails = sum(t[1] for t in tails_m)
+            rw_j -= w_tails
+            self.assertEqual(rw_j, 0)
+            ub_sp += (1 << pk_j) * ((1 << a_tails) - 1)
+            self.assertLess(4000 * ub_sp, 3227 * d_alt)
+
+        # 13. Memoization, type-tag, and fast-simulation edge cases (deepcopy isolation, mock bypass, bool/float type confusion)
+        import collatz_analysis.cs_cegar_redteam as rt_mod
+        import collatz_analysis.cs_forest_transfer as cft_mod
+
+        self.assertFalse(cft_mod.is_first_hit_one_pair((), 0))
+        self.assertFalse(cft_mod.is_first_hit_one_pair((0,), 0))
+        self.assertFalse(cft_mod.is_first_hit_one_pair((1, 0), 0))
+        self.assertFalse(cft_mod.is_first_hit_one_pair((0, 1), 0))
+        self.assertFalse(cft_mod.is_first_hit_one_pair((1,), 0))
+        self.assertTrue(cft_mod.is_first_hit_one_pair((1,), 1))
+        self.assertTrue(cft_mod.is_first_hit_one_pair((1,) * 12, 0))
+        self.assertFalse(
+            cft_mod.is_first_hit_one_pair(cft_mod.trivial_loop_extend_one_pair((1, 1), 0), 0)
+        )
+        with self.assertRaises(ValueError):
+            cft_mod.is_first_hit_one_pair((1,), -1)
+
+        det_1x1 = rt_mod._solve_laurent_2log_interpolation_det(1, 2, 1, 1, 1, 1)
+        self.assertEqual(det_1x1["det_int"], 1)
+        det_1x1["det_mod_primes"][1_000_000_007] = -999
+        self.assertEqual(
+            rt_mod._solve_laurent_2log_interpolation_det(1, 2, 1, 1, 1, 1)["det_mod_primes"][
+                1_000_000_007
+            ],
+            1,
+        )
+        for bad_prec in (True, False, -10, 0, 10, 49):
+            with self.assertRaises(ValueError):
+                rt_mod._solve_laurent_perturbed_cubic_gap_det(3, 5, 2, 2, 2, 2, prec=bad_prec)  # type: ignore[arg-type]
+
+        # _memoize_pure_dict must strictly separate bool/float/int keys
+        _ = rt_mod._solve_beukers_rhin_2d_and_const_elimination(True)
+        br_int1 = rt_mod._solve_beukers_rhin_2d_and_const_elimination(1)
+        self.assertIs(type(br_int1["degree_n"]), int)
+        self.assertEqual(br_int1["degree_n"], 1)
+        with self.assertRaises(TypeError):
+            rt_mod._solve_beukers_rhin_2d_and_const_elimination(1.0)  # type: ignore[arg-type]
+
+        # Warm witness ground-truth cache must never confuse bool/float with int or miss same-path overwrites
+        _ = rt_mod.verify_witness_bank_ground_truth()
+        with tempfile.TemporaryDirectory() as tmp_gt_dir:
+            same_path = Path(tmp_gt_dir) / "mut_bank.json"
+            base_bank = json.loads(rt_mod.default_witness_bank_path().read_text(encoding="utf-8"))
+            same_path.write_text(json.dumps(base_bank), encoding="utf-8")
+            self.assertTrue(
+                rt_mod.verify_witness_bank_ground_truth(same_path)["all_witnesses_ground_truth_verified"]
+            )
+
+            # Overwrite same path in-place with float-for-int mutation (`seed = float(seed)`)
+            float_bank = copy.deepcopy(base_bank)
+            w0_id = float_bank["domains"]["z_pos_high_glide"][0]["witness_id"]
+            float_bank["domains"]["z_pos_high_glide"][0]["seed"] = float(
+                float_bank["domains"]["z_pos_high_glide"][0]["seed"]
+            )
+            same_path.write_text(json.dumps(float_bank), encoding="utf-8")
+            res_float = rt_mod.verify_witness_bank_ground_truth(same_path)
+            self.assertFalse(res_float["all_witnesses_ground_truth_verified"])
+            self.assertIn(w0_id, res_float["failed_witness_ids"])
+
+            # Overwrite same path in-place with bool-for-int mutation (`gap_sign: 1 -> True`)
+            bool_bank = copy.deepcopy(base_bank)
+            conv0_id = bool_bank["domains"]["log2_3_convergents"][0]["witness_id"]
+            bool_bank["domains"]["log2_3_convergents"][0]["gap_sign"] = True
+            same_path.write_text(json.dumps(bool_bank), encoding="utf-8")
+            res_bool = rt_mod.verify_witness_bank_ground_truth(same_path)
+            self.assertFalse(res_bool["all_witnesses_ground_truth_verified"])
+            self.assertIn(conv0_id, res_bool["failed_witness_ids"])
+
+        # Campaign cache deepcopy isolation & mock.patch callee bypass
+        w20_copy_test = rt_mod.run_wave20_whole_space_campaign()
+        w20_copy_test["passed"] = False
+        w20_copy_test["front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k"][
+            "c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified"
+        ] = False
+        w20_fresh = rt_mod.run_wave20_whole_space_campaign()
+        self.assertTrue(w20_fresh["passed"])
+        self.assertTrue(
+            w20_fresh["front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k"][
+                "c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified"
+            ]
+        )
+        with mock.patch.object(
+            rt_mod,
+            "audit_w20_front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k",
+            return_value={
+                "c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified": False,
+                "simultaneous_full_nonblocktri_3d_4d_farkas_verified": True,
+                "dp2_no_1_35_cycles_and_alt_k_spike_exclusions_verified": True,
+            },
+        ) as m_fa20:
+            w20_mocked = rt_mod.run_wave20_whole_space_campaign()
+            self.assertTrue(m_fa20.called)
+            self.assertFalse(w20_mocked["passed"])
+        self.assertTrue(rt_mod.run_wave20_whole_space_campaign()["passed"])
+
+        # Deep internal & cross-module mock.patch bypass on warm caches
+        _ = rt_mod.run_wave6_whole_space_campaign()
+        with mock.patch.object(
+            rt_mod,
+            "_solve_laurent_2log_interpolation_det",
+            side_effect=RuntimeError("internal-laurent-patched"),
+        ) as m_int_det:
+            with self.assertRaises(RuntimeError):
+                rt_mod.run_wave6_whole_space_campaign()
+            self.assertTrue(m_int_det.called)
+        self.assertTrue(rt_mod.run_wave6_whole_space_campaign()["passed"])
+
+        _ = rt_mod.audit_w11_front_d_supercritical_dyadic_and_markov_mod162()
+        with mock.patch.object(
+            cft_mod,
+            "is_first_hit_one_pair",
+            return_value=False,
+        ) as m_xmod_fh:
+            a11_patched = rt_mod.audit_w11_front_d_supercritical_dyadic_and_markov_mod162()
+            self.assertTrue(m_xmod_fh.called)
+            self.assertFalse(a11_patched["first_hit_shift_ge3_and_pow3_ones_verified"])
+            gt_patched = rt_mod.verify_witness_bank_ground_truth()
+            self.assertFalse(gt_patched["all_witnesses_ground_truth_verified"])
+        self.assertTrue(
+            rt_mod.audit_w11_front_d_supercritical_dyadic_and_markov_mod162()[
+                "first_hit_shift_ge3_and_pow3_ones_verified"
+            ]
+        )
+        self.assertTrue(rt_mod.verify_witness_bank_ground_truth()["all_witnesses_ground_truth_verified"])
+
+    def test_wave20_lean4_zero_custom_axioms_docstring_and_pii_audit(self) -> None:
+        import json
+        import re
+        from collatz_analysis.formal_proofs import (
+            ALLOWED_LEAN4_FOUNDATIONAL_AXIOMS,
+            verify_lean4_kernel_proofs,
+        )
+
+        pkg_dir = Path(__file__).resolve().parent.parent
+        res = verify_lean4_kernel_proofs()
+        self.assertTrue(res["pure_kernel_verified"])
+        self.assertTrue(res["zero_sorry_verified"])
+        self.assertTrue(res["zero_warnings_verified"])
+        self.assertGreaterEqual(len(res["lean_files"]), 79)
+        self.assertGreaterEqual(res["theorems_audited"], 2533)
+        self.assertGreaterEqual(res["axiom_free_theorem_count"], 626)
+        self.assertTrue(any(Path(p).name == "Wave20WholeSpaceCore.lean" for p in res["lean_files"]))
+        self.assertTrue(any(Path(p).name == "Wave20WholeSpace.lean" for p in res["lean_files"]))
+
+        ax_map = res["axioms_by_theorem"]
+        w20_theorems = (
+            "twosided_c39_c78_quadratic_bilinear_norm_impossibility",
+            "simultaneous_d3_and_d4_full_nonblocktri_farkas_locks",
+            "leftAnchoredDP2_no_1_to_35_cycles_and_alternating_k_spike_exclusions",
+            "laurent_16x16_t4u4_u6_to_9_tropical_2adic_3adic_and_log_zero_horizon",
+            "laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_elimination",
+            "m_block_alternating_k_spike_multiprime_hensel_brox_and_9block_elimination",
+            "binary_five_gram_debruijn_syzygies",
+            "eventual_seventeen_var_and_complete_5gram_exp_impossibility",
+            "cousin_diamond17_q6_noninteger_avoids_cone18",
+            "cousin_diamond17_hensel_inv_and_nat_int_q6_agreement",
+            "cousin_diamond17_outside_cones4to18_descent_and_nonreentry",
+            "cousin_diamond17_cones4to18_exact_return",
+            "cousin_diamond17_global_convergence",
+            "cousin_diamond17_fifteen_tier_cascade_and_laurent_impossibility",
+            "cousin_diamond17_counter_model_separation",
+            "markovShift_mod3188646_bijection_and_mod8192_prefix432_lift",
+            "mod2187_span18_span23_and_mod6561_span25_stalls_and_seven_step_macro_cert",
+            "dyadic_window_sub125_6bit_collision_rate_7_over_26_exponential_occupancy",
+            "wave20_whole_space_master_synthesis",
+        )
+        for thm in w20_theorems:
+            self.assertIn(thm, ax_map)
+            self.assertTrue(
+                set(ax_map[thm]).issubset(ALLOWED_LEAN4_FOUNDATIONAL_AXIOMS),
+                f"Unexpected custom axiom in {thm}: {ax_map[thm]}",
+            )
+
+        self.assertEqual(
+            ax_map["cousin_diamond17_counter_model_separation"],
+            [],
+            "Expected [] axioms on cousin_diamond17_counter_model_separation",
+        )
+        for cf_thm in (
+            "twosided_c39_c78_quadratic_bilinear_norm_impossibility",
+            "binary_five_gram_debruijn_syzygies",
+            "cousin_diamond17_q6_noninteger_avoids_cone18",
+            "mod2187_span18_span23_and_mod6561_span25_stalls_and_seven_step_macro_cert",
+        ):
+            self.assertNotIn(
+                "Classical.choice",
+                ax_map[cf_thm],
+                f"Expected choice-free proof on {cf_thm}: {ax_map[cf_thm]}",
+            )
+
+        # Verify zero shell-escape control-byte corruption & zero duplicate imports in Wave 20 Lean modules
+        for w20_mod in ("Wave20WholeSpaceCore.lean", "Wave20WholeSpace.lean"):
+            mod_path = pkg_dir / "CollatzFormal" / w20_mod
+            raw_bytes = mod_path.read_bytes()
+            bad_ctrl = [b for b in set(raw_bytes) if b < 32 and b not in (10, 13)]
+            self.assertEqual(bad_ctrl, [], f"Control-byte corruption in {w20_mod}: {bad_ctrl}")
+            import_lines = [
+                ln.strip()
+                for ln in mod_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip().startswith("import ")
+            ]
+            self.assertEqual(
+                len(import_lines),
+                len(set(import_lines)),
+                f"Duplicate import lines in {w20_mod}: {import_lines}",
+            )
+
+        w20_src = (
+            (pkg_dir / "CollatzFormal/Wave20WholeSpaceCore.lean").read_text(encoding="utf-8")
+            + "\n"
+            + (pkg_dir / "CollatzFormal/Wave20WholeSpace.lean").read_text(encoding="utf-8")
+        )
+        self.assertIsNone(re.search(r"->\s*True\s*:=", w20_src))
+        self.assertIsNone(re.search(r"fun\s+(?:_\s+)+=>\s*trivial\b", w20_src))
+        single_doc_pat = re.compile(
+            r"(?:set_option[^\n]+\n\s*)*/--((?:(?!-/).)*?)-/\s*(?:set_option[^\n]+\n\s*)*(private\s+)?theorem\s+([A-Za-z0-9_']+)\b",
+            flags=re.S,
+        )
+        doc_matches = single_doc_pat.findall(w20_src)
+        public_doc_matches = [m for m in doc_matches if not m[1].strip()]
+        self.assertEqual(len(public_doc_matches), 19)
+        for doc, priv_kw, thm_name in doc_matches:
+            if priv_kw.strip():
+                self.assertNotIn("Theorem ", doc, f"Public Theorem docstring attached to private {thm_name}")
+            else:
+                self.assertIn(thm_name, ax_map, f"Unaudited theorem docstring on {thm_name}")
+                m_hdr = re.search(r"Theorem\s+[A-Za-z0-9.']+\s*\(`([A-Za-z0-9_']+)`", doc)
+                self.assertIsNotNone(m_hdr, f"Missing Theorem (`name`) header on {thm_name}")
+                assert m_hdr is not None
+                self.assertEqual(m_hdr.group(1), thm_name, f"Mismatched docstring header on {thm_name}")
+                if "`[]` axioms" in doc:
+                    self.assertEqual(ax_map[thm_name], [], f"False []-axiom docstring on {thm_name}")
+                if "choice-free" in doc:
+                    self.assertNotIn("Classical.choice", ax_map[thm_name], f"False choice-free docstring on {thm_name}")
+
+        axfree_claim_pats = (
+            re.compile(r"`([A-Za-z0-9_']+)`\s*\(`\[\]`\s*axioms", flags=re.I),
+            re.compile(r"`([A-Za-z0-9_']+)`\s*\[\s*`\[\]`\s*axioms\s*\]", flags=re.I),
+            re.compile(r"`([A-Za-z0-9_']+)`\s*,\s*`\[\]`\s*axioms", flags=re.I),
+        )
+        choice_free_claim_pats = (
+            re.compile(r"`([A-Za-z0-9_']+)`\s*\(\s*choice-free\b", flags=re.I),
+            re.compile(r"`([A-Za-z0-9_']+)`\s*\[\s*choice-free\b", flags=re.I),
+            re.compile(r"`([A-Za-z0-9_']+)`\s*,\s*choice-free\b", flags=re.I),
+        )
+        for doc_rel in (
+            "CollatzFormal/Wave20WholeSpaceCore.lean",
+            "CollatzFormal/Wave20WholeSpace.lean",
+            "PROOF_SPACE_LEDGER.md",
+            "MATHEMATICAL_FINDINGS.md",
+            "README.md",
+            "witness_bank.json",
+        ):
+            doc_txt = (pkg_dir / doc_rel).read_text(encoding="utf-8")
+            for pat in axfree_claim_pats:
+                for thm_ref in pat.findall(doc_txt):
+                    self.assertEqual(
+                        ax_map.get(thm_ref),
+                        [],
+                        f"False []-axiom claim in {doc_rel} on {thm_ref}: {ax_map.get(thm_ref)}",
+                    )
+            for pat in choice_free_claim_pats:
+                for thm_ref in pat.findall(doc_txt):
+                    self.assertIn(thm_ref, ax_map, f"Unknown choice-free theorem ref {thm_ref} in {doc_rel}")
+                    self.assertNotIn(
+                        "Classical.choice",
+                        ax_map[thm_ref],
+                        f"False choice-free claim in {doc_rel} on {thm_ref}: {ax_map[thm_ref]}",
+                    )
+        self.assertNotIn("(`[]` Axioms)", w20_src)
+
+        # Verify all Wave-20 Lean declaration identifiers cited in docs/JSON actually exist as PUBLIC declarations in CollatzFormal/*.lean
+        pub_lean_decl_pat = re.compile(
+            r"^(?:protected\s+|noncomputable\s+)*(?:theorem|lemma|def|abbrev|structure|inductive|class)\s+([A-Za-z0-9_']+)",
+            flags=re.M,
+        )
+        pub_lean_decls = {
+            m_d.group(1)
+            for lf in (pkg_dir / "CollatzFormal").glob("*.lean")
+            for m_d in pub_lean_decl_pat.finditer(lf.read_text(encoding="utf-8"))
+        }
+        py_decl_pat = re.compile(r"^def\s+([A-Za-z0-9_]+)\s*\(", flags=re.M)
+        py_decls = {
+            m_p.group(1)
+            for pf in pkg_dir.glob("*.py")
+            for m_p in py_decl_pat.finditer(pf.read_text(encoding="utf-8"))
+        }
+        self.assertIn("fullNonBlockTriMat3DC39", pub_lean_decls)
+        self.assertIn("fullNonBlockTriMat4DC39", pub_lean_decls)
+        self.assertIn("chooseSevenStepTernaryCarry6561", pub_lean_decls)
+        self.assertIn("allMAltMultiSpikeBlocks", pub_lean_decls)
+        for idx_5g in range(32):
+            self.assertIn(f"binaryFiveGram{idx_5g:05b}", pub_lean_decls)
+        wb_json = json.loads((pkg_dir / "witness_bank.json").read_text(encoding="utf-8"))
+        all_hyp_ids = {h["hypothesis_id"] for h in wb_json["falsified_hypotheses"]}
+        for doc_rel in ("PROOF_SPACE_LEDGER.md", "MATHEMATICAL_FINDINGS.md", "README.md", "witness_bank.json"):
+            doc_t = (pkg_dir / doc_rel).read_text(encoding="utf-8")
+            for tick in set(re.findall(r"`([A-Za-z_][A-Za-z0-9_']*)`", doc_t)):
+                if tick.startswith("T_diamond") or tick in py_decls:
+                    continue
+                if re.fullmatch(r"W20_H\d+", tick):
+                    self.assertTrue(
+                        any(hid.startswith(tick + "_") for hid in all_hyp_ids),
+                        f"Unknown short Wave 20 hypothesis tag {tick!r} in {doc_rel}",
+                    )
+                    continue
+                if tick.startswith("W20_H"):
+                    self.assertIn(
+                        tick,
+                        all_hyp_ids,
+                        f"Unknown Wave 20 hypothesis ID {tick!r} in {doc_rel}",
+                    )
+                    continue
+                if any(
+                    kw in tick
+                    for kw in (
+                        "fullNonBlockTri",
+                        "nonblocktri",
+                        "farkas_locks",
+                        "diamond17",
+                        "Diamond17",
+                        "3188646",
+                        "4782969",
+                        "SevenStepTernaryCarry",
+                        "FiveGram",
+                        "five_gram",
+                        "seventeen_var",
+                        "bilinQuadNorm",
+                        "quadratic_bilinear_norm",
+                        "alternating_k_spike",
+                        "allMAltMultiSpike",
+                        "u6_to_9",
+                        "u10_to_13",
+                        "span18_span23",
+                        "sub125_6bit",
+                        "wave20_whole_space",
+                        "_w20",
+                        "W20",
+                    )
+                ):
+                    self.assertIn(
+                        tick,
+                        pub_lean_decls,
+                        f"Dangling or private Lean identifier {tick!r} in {doc_rel}",
+                    )
+
+        # Verify all witness IDs cited across Lean, Markdown, JSON, and non-test Python files exist in witness_bank.json
+        all_witness_ids = {
+            entry["witness_id"]
+            for dom_entries in wb_json["domains"].values()
+            for entry in dom_entries
+        }
+        witness_ref_pat = re.compile(
+            r"\b((?:BEUKERS|CONV|COPRIME|LAURENT|M1|M2|M3|PADE|RECIPROCITY|ZPOS)_[A-Z0-9_]{5,})\b"
+        )
+        for chk_path in (
+            *(pkg_dir / "CollatzFormal").glob("*.lean"),
+            pkg_dir / "PROOF_SPACE_LEDGER.md",
+            pkg_dir / "MATHEMATICAL_FINDINGS.md",
+            pkg_dir / "README.md",
+            pkg_dir / "witness_bank.json",
+            pkg_dir / "cs_cegar_redteam.py",
+        ):
+            chk_txt = chk_path.read_text(encoding="utf-8")
+            for wid_ref in set(witness_ref_pat.findall(chk_txt)):
+                self.assertIn(
+                    wid_ref,
+                    all_witness_ids,
+                    f"Dangling witness ID {wid_ref!r} in {chk_path.name}",
+                )
+
+        # Repo-wide zero-PII / machine-path hygiene scan across tracked source & docs
+        forbidden_tokens = (
+            "Us" + "ers" + "\\",
+            "Us" + "ers/",
+            "/" + "home" + "/",
+            "C:" + "\\",
+            "C:" + "/",
+        )
+        for path in sorted(pkg_dir.rglob("*")):
+            if ".lake" in path.parts or "__pycache__" in path.parts or path.is_dir():
+                continue
+            if path.suffix in {".py", ".lean", ".md", ".json", ".c"}:
+                txt = path.read_text(encoding="utf-8")
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, txt, f"Forbidden path token {tok!r} in {path.name}")
+
+    def test_cli_summary_includes_wave20_loop_and_exit_gate(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+        from collatz_analysis.cli import main as cli_main
+
+        rc_sum, out = _get_cached_cli_summary_dp50(cli_main)
+        self.assertEqual(rc_sum, 0)
+        self.assertIn("[Wave 20 Whole-Space Proof Loop]", out)
+        self.assertIn("A=True, B=True", out)
+        self.assertIn("C=True, T_diamond17=True, D=True", out)
+        self.assertLess(
+            out.index("[Wave 19 Whole-Space Proof Loop]"),
+            out.index("[Wave 20 Whole-Space Proof Loop]"),
+        )
+        self.assertLess(
+            out.index("[Wave 20 Whole-Space Proof Loop]"),
+            out.index("[Lean 4 Kernel Verification]"),
+        )
+
+        failed_w20 = {
+            "passed": False,
+            "verdict": "FALSIFIED",
+            "universality_gate_passed": True,
+            "witness_bank_total_entries": 167,
+            "witness_bank_falsified_count": 72,
+            "witness_bank_ground_truth_verified": True,
+            "front_a_full_nonblocktri_quadratic_norm_and_dp2_35cycle_alt_k": {
+                "c39_c78_quadratic_norm_and_full_nonblocktri_gt_verified": True,
+                "simultaneous_full_nonblocktri_3d_4d_farkas_verified": False,
+                "dp2_no_1_35_cycles_and_alt_k_spike_exclusions_verified": True,
+            },
+            "front_b_16x16_u9_tropical_12x12_u13_mod729_and_alt_brox": {
+                "laurent_16x16_t4u4_u6_to_9_and_tropical_2adic_3adic_verified": False,
+                "laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_verified": True,
+                "alt_k_spike_multiprime_hensel_brox_and_9block_verified": True,
+            },
+            "front_c_complete_5gram_debruijn_exp_and_diamond17": {
+                "five_gram_debruijn_syzygies_and_16_periodic_families_verified": False,
+                "cousin_diamond17_outside_cones4to18_descent_verified": True,
+                "cousin_diamond17_cone18_15tier_cascade_verified": False,
+                "cousin_diamond17_hensel_inv_and_int_q6_verified": True,
+                "cousin_diamond17_countermodels_verified": True,
+            },
+            "front_d_markov_mod3188646_and_sub125_rate_7_over_26_exponential_occupancy": {
+                "markov_mod3188646_and_mod8192_prefix432_lift_verified": False,
+                "all216_len12_escapes_verified": True,
+                "mod2187_and_mod6561_stalls_verified": True,
+                "sub125_6bit_collision_rate_7_over_26_exponential_occupancy_verified": True,
+                "sub125_min_m0": 124,
+                "sub125_rate_num": 7,
+                "sub125_rate_den": 26,
+            },
+        }
+        buf_fail = io.StringIO()
+        with mock.patch(
+            "collatz_analysis.cs_cegar_redteam.run_wave20_whole_space_campaign",
+            return_value=failed_w20,
+        ), mock.patch(
+            "collatz_analysis.cli.verify_lean4_kernel_proofs",
+            return_value={"lean_available": False, "static_hygiene_clean": True},
+        ), _fast_unrelated_cli_theorems(), contextlib.redirect_stdout(buf_fail):
+            rc_fail = cli_main(["--summary", "--dp-depth", "10"])
+        self.assertEqual(rc_fail, 1)
+        self.assertIn("A=False, B=False", buf_fail.getvalue())
+        self.assertIn("C=False, T_diamond17=False, D=False", buf_fail.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

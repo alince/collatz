@@ -1982,6 +1982,257 @@
         "kills_mechanisms": [
           "claims that conditioning on the unique weight-11 surviving length-11 mod-2048 all-ones prefix r = 2047 ([1]^11) forces parityWeight(u) >= 13 across length >= 12 core words without lifting to mod 4096 (escaped at w(u) = 12 via [1]^11 ++ [0]^27 ++ [1]), OR that 4-step Mod-243 in span <= 16 (min 10 < 16 at u_norm = 160) or 5-step Mod-729 in span <= 20 (min 29 < 32 at u_norm = 322) achieves slope c = 4 without lifting to 6-step Mod-2187"
         ]
+      },
+      {
+        "witness_id": "ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK",
+        "seed": 27,
+        "compressed_steps_to_1": 70,
+        "c39_full_nonblocktri_topleft_val": 2,
+        "c39_3d_full_nonblocktri_strict_rules": 39,
+        "c78_3d_full_nonblocktri_strict_rules": 78,
+        "c39_4d_full_nonblocktri_strict_rules": 39,
+        "c78_4d_full_nonblocktri_strict_rules": 78,
+        "c39_w19_3d_farkas_max_pos_excess": 9,
+        "c39_w19_4d_farkas_max_pos_excess": 6,
+        "c39_parikh_quadratic_strict_rules": 0,
+        "kills_mechanisms": [
+          "full non-block-triangular .B + .T simultaneously top-row-and-subdiagonal-active d = 3 (8-parameter) and d >= 4 (9-parameter) cones on TwoSided(2x3) c39 (39/39 strict) and TwoSided(2x6) c78 (78/78 strict)",
+          "Wave 19 4-channel Farkas syzygies on full non-block-triangular 3D (+9 excess) and 4D (+6 excess) cones",
+          "non-linear quadratic / bilinear vector-norm (x^T Q x + u^T x) interpretations on Parikh / left-off-topleft-zero representations of c39 and c78"
+        ]
+      },
+      {
+        "witness_id": "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2",
+        "seed": 311,
+        "next_compressed": 467,
+        "preimage_5gram_even_sibling": 934,
+        "preimage_5gram_shared_9var": [
+          9,
+          6,
+          4,
+          1,
+          1,
+          0,
+          1,
+          0,
+          0
+        ],
+        "preimage_5gram_seed": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "preimage_5gram_target": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          0,
+          0
+        ],
+        "preimage_5gram_even": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          0,
+          0
+        ],
+        "preimage_5gram_syr2_seed": 3131,
+        "preimage_5gram_syr2_mid": 4697,
+        "preimage_5gram_syr2_end": 3523,
+        "preimage_5gram_syr2_shared_4gram": [
+          1,
+          1,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          1,
+          1,
+          1,
+          1,
+          0
+        ],
+        "kills_mechanisms": [
+          "pure 5-gram Berg-Meinardus preimage weights (e.g. w_5g(n) = 2^(c_01101(n))) when all 9 Wave-19 De Bruijn coordinates stay invariant across 311 -> 467 (2^0 + 2^1 = 3 > 1 = 2^0)",
+          "17-variable independent binary De Bruijn exponential preimage weights (e.g. 4^(c_01101(n)) / 2^(L(n)) on 311 -> 467 and 934 -> 467)",
+          "2-step Syracuse 4-gram invariance hypotheses (3131 -> 4697 -> 3523 preserves identical L = 12 and all 16 binary 4-gram counts while changing 5-grams)"
+        ]
+      },
+      {
+        "witness_id": "ZPOS_COUSIN_DIAMOND17_CONE18_221360928240191817869_JUMP",
+        "seed": 221360928240191817869,
+        "cousin_diamond17_next": 83010348090071931701,
+        "cousin_diamond17_steps_to_1": 32,
+        "phi_diamond2_seed": 3719763958858523811924489968142770978782791451253963950078,
+        "phi_diamond2_next": 5296304542984109099543855815631091935009741728293756163090,
+        "kills_mechanisms": [
+          "single-step Phi_diamond2 Lyapunov descent on 17th solvable cousin T_diamond17 across Cone 18 -> Cone 17 (Phi_2 jumps 1.42x)",
+          "14-tier omega^14 Cone-17-and-below lexicographic ordinal rankings without a 15th Cone-18 tier"
+        ]
+      },
+      {
+        "witness_id": "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS",
+        "seed": 1122690631010582595418979714809782839280439847045213412269716115488794617109930992627642119328416684363416302296452778078626353503849023092420929841442283794615052686468614425302573618295938886609121865841792458596686906982099047041213020573695,
+        "compressed_steps_to_1": 828,
+        "core_word": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ],
+        "q_index": 0,
+        "survives_mod373248": true,
+        "allones12_prefix_weight12": 12,
+        "allones12_escape_parity_weight": 13,
+        "dyadic_mod2187_span18_min_tuples": 5,
+        "dyadic_mod2187_span23_min_tuples": 60,
+        "dyadic_mod6561_span25_min_tuples": 88,
+        "kills_mechanisms": [
+          "hypotheses claiming the unique all-ones length-12 mod-4096 prefix r = 4095 ([1]^12) forces parityWeight(u) >= 14 across length >= 13 core words without lifting to mod 8192",
+          "6-step Mod-2187 slope c = 3 (span <= 18, stalling at 5 < 64 at u_norm = 844) and sub-4.0 span <= 23 (stalling at 60 < 64 at u_norm = 1564) ternary-carry macro-encodings",
+          "7-step Mod-6561 span <= 25 ternary-carry macro-encodings (stalling at 88 < 128 at u_norm = 5938; sharp uniform threshold for 128 = 2^7 branches is span <= 26, rate 7/26 > 1/4)"
+        ]
       }
     ],
     "m1_q2_pos": [
@@ -2974,6 +3225,198 @@
         "kills_mechanisms": [
           "proofs of T_diamond16 omega^14 Cone-17 -> Cone-16 -> ... -> Cone-5 convergence omitting Z-discreteness at 0 < x < 1729382015289219893"
         ]
+      },
+      {
+        "witness_id": "M1_DP2_34CYCLE_3335432903959477_OVER_267443361963083",
+        "x0": "3335432903959477/267443361963083",
+        "numerator": 3335432903959477,
+        "denominator": 267443361963083,
+        "period_k": 54,
+        "weight_w": 34,
+        "m_blocks": 1,
+        "parity_vector": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kills_mechanisms": [
+          "pure rational Q_(2)^+ 31..35-odd-step cycle exclusion without Z-integrality D | dp2IterCarry(shifts) ((3^34 - 2^34) % (2^54 - 3^34) = 630562802012405 != 0)",
+          "unconditional 1..35-step DP2 cycle-freedom proofs attempting to omit concrete odd-seed verification below N_cut"
+        ]
+      },
+      {
+        "witness_id": "M1_BALANCED_9BLOCK_SEVEN_PIVOT_ESCAPE",
+        "x0": "527380551069085004949300984856476745794046569204936926887113415554070321/218162495909402440405234677881449407030794603393812177471730035115460815",
+        "numerator": 527380551069085004949300984856476745794046569204936926887113415554070321,
+        "denominator": 218162495909402440405234677881449407030794603393812177471730035115460815,
+        "period_k": 243,
+        "weight_w": 153,
+        "m_blocks": 9,
+        "balanced_9block_params": [
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            2
+          ],
+          [
+            17,
+            74
+          ]
+        ],
+        "balanced_9block_h0": 108072798863153545087708874450840735654235704646119941580337719442147,
+        "balanced_9block_seven_pivot_ub": 104684366421348209100637052161843086093502622490385868750992756118067772131,
+        "balanced_9block_eight_pivot_ub": 106250596387046246806142217423407768505036189690142410019364693673409251,
+        "kills_mechanisms": [
+          "1..7-pivot cross-block carry telescoping bounds on balanced m = 9 Brox tuples ([(17, 2)^8, (17, 74)] escapes p = 7 across all 9 cyclic rotations while p = 8 crushes H_0 < UB_8 < 3*D by > 117x)"
+        ]
+      },
+      {
+        "witness_id": "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE",
+        "x0": "778996071871878377971/420491770248316829",
+        "numerator": 778996071871878377971,
+        "denominator": 420491770248316829,
+        "period_k": 65,
+        "weight_w": 41,
+        "m_blocks": 9,
+        "het_multispike_9block_params": [
+          [
+            4,
+            2
+          ],
+          [
+            4,
+            2
+          ],
+          [
+            8,
+            8
+          ],
+          [
+            4,
+            2
+          ],
+          [
+            4,
+            2
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            5,
+            2
+          ],
+          [
+            4,
+            2
+          ],
+          [
+            5,
+            2
+          ]
+        ],
+        "het_multispike_9block_h0": 48713535227632918425,
+        "het_multispike_9block_rot2_eight_pivot_ub": 71759228603427571581,
+        "het_multispike_9block_hensel_qmin": 609,
+        "kills_mechanisms": [
+          "non-Hensel 8-pivot (3*D) Brox bounds on convergent (W = 41, K = 65) m = 9 heterogeneous multi-spike 2 | a_j systems (escapes 3*D across all 9 cyclic rotations while s = 8 Hensel q_0 >= 609 crushes rotation j = 2 by > 3.5x)"
+        ]
+      },
+      {
+        "witness_id": "M1_COUSIN_DIAMOND17_1_OVER_7",
+        "x0": "1/7",
+        "numerator": 1,
+        "denominator": 7,
+        "system": "T_diamond17",
+        "orbit": [
+          "1/7",
+          "5/7",
+          "11/7",
+          "20/7",
+          "2/7"
+        ],
+        "kills_mechanisms": [
+          "pure 2-adic / 3-adic local convergence arguments for 17th solvable cousin T_diamond17 ignoring Z-integrality (1/7 forms a 5-cycle in Q_(6)^+ while avoiding Cones 4..18)"
+        ]
       }
     ],
     "m2_z_neg": [
@@ -3322,6 +3765,22 @@
         ],
         "kills_mechanisms": [
           "T_diamond16 omega^14 Cone-17 -> Cone-16 -> ... -> Cone-5 convergence claims omitting q = 3 carry-shift alignment"
+        ]
+      },
+      {
+        "witness_id": "M3_COUSIN_DIAMOND17_7X1_CYCLE5",
+        "seed": 5,
+        "multiplier_q": 7,
+        "system": "T_diamond17_q7",
+        "orbit": [
+          5,
+          18,
+          9,
+          32,
+          10
+        ],
+        "kills_mechanisms": [
+          "multiplier-agnostic structural proofs for T_diamond17 that fail to use q = 3 (7x + 1 cousin enters positive 5-cycle [5, 18, 9, 32, 10])"
         ]
       }
     ],
@@ -3756,6 +4215,23 @@
         "laurent_12x12_t4u3_5_2_u11_det_nonzero": true,
         "kills_mechanisms": [
           "claims that restoring square grid symmetry T = U = 4 on rank-4 16x16 (T = 4, U = 4) two-base Schneider-Laurent determinants recovers Wave 14 9x9 (T = U = 3) Collatz-cone strict positivity (> 0): inside 3^W < 2^K and 2^K < 2*3^W (with (3, 5) inside 3*K <= 5*W), det_16(3, 5, 1) < 0 flips sign against det_16(4, 7, 1) > 0, while projective P^1(F_p) sieves (p = 31, 59, 41, 67, 37) prove global ZERO-FREE non-vanishing across 100% of W, K >= 1 for ALL u = 1..5 (eliminating 12x12 K = 4*W zero ray!)"
+        ]
+      },
+      {
+        "witness_id": "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34",
+        "W": 3,
+        "K": 5,
+        "gap_sign": 1,
+        "abs_gap": 5,
+        "laurent_16x16_t4u4_u6_3_5_nonzero": true,
+        "laurent_16x16_t4u4_u1_trop_2adic_17_divides": true,
+        "laurent_16x16_t4u4_u1_trop_3adic_17_divides": true,
+        "laurent_12x12_t4u3_ray_5_34_u17_qu_mod243": 0,
+        "laurent_12x12_t4u3_ray_5_34_u17_qu_mod729": 486,
+        "laurent_12x12_t4u3_5_34_u11_det_nonzero": true,
+        "kills_mechanisms": [
+          "hypotheses claiming symmetric 16x16 (T = 4, U = 4) lacks dual (2, 3)-adic Newton-polygon tropical valuation locks or exhibits a resonant zero ray analogous to 9x9 (81w', 32k') or 12x12 K = 4W",
+          "Wave 19 mod-243 resonant-ray sieves on higher 12x12 (T = 4, U = 3) ray (5*W, 34*W) at u = 17 (Q_17(5, 34) % 243 == 0 escapes mod 243 while Q_17(5, 34) % 729 == 486 != 0 is killed by Wave 20 mod-729 lift)"
         ]
       }
     ]
@@ -4364,6 +4840,42 @@
       "minimal_witness_id": "ZPOS_DYADIC_ALLONES11_WEIGHT12_ESCAPE_AND_MOD729_STALL",
       "secondary_witness_id": "ZPOS_DYADIC_ALLONES10_WEIGHT11_PREFIX_ESCAPE",
       "failure_diagnosis": "All 108/108 surviving length-11 mod-2048 prefixes admit explicit surviving Mod373248 first-hit q = 0 escapes at w(u) <= 12 < 13 (including all-ones r = 2047 via [1]^11 ++ [0]^27 ++ [1]), proving 0/108 length-11 mod-2048 prefixes force w(u) >= 13, whereas lifting to length-12 mod-4096 yields exact 216 = 1 + 10 + 38 + 69 + 64 + 29 + 5 surviving prefixes where r = 4095 ([1]^12) forces w(u) >= 13 across 100% of length >= 13 proper extensions alongside complete mod-1062882 (2 * 3^12, 354294/1062882 surviving classes, pref ++ replicate 13 true % 1062882 = 531441) Markov bijectivity and 3^(w - 13) fiber equidistribution (`markovShift_mod1062882_bijection_and_mod4096_prefix216_lift`); meanwhile 4-step Mod-243 stalls at 10 < 16 = 2^4 branches in span <= 16 (u_norm = 160) and 5-step Mod-729 stalls at 29 < 32 = 2^5 branches in span <= 20 (u_norm = 322) (`mod243_span16_and_mod729_span20_stalls_and_mod2187_six_step_macro_cert` [choice-free]), whereas normalized 1458-state 6-step Mod-2187 ternary-carry macro-encoding (`chooseSixStepTernaryCarry2187`, >= 64 = 2^6 branches in 12 <= span <= 24, exact rate 24/6 = 4.000 -> slope c = 4!) paired with 5-bit (s = 5) bottom multiplicative-dlog collision lifting modulo 3^13 = 1,594,323 (`bottom5BitBucket1594323` at stride = 54, coset 11, max b_1 = 75, max e_1 = 128!) proves unconditional sub-160-threshold (M_0 = 159 <= 160, down from 210!) AND strictly steeper-slope (c = 4 <= 4, beating 1/5!) exponential surviving-leaf occupancy >= 2^B (>= 2^((M - 159)/4) across ALL M >= 159, with >= 2 surviving leaves across ALL M >= 163) for ALL B >= 0 and ALL M >= 159 + 4 * B at linear horizon L_max >= M (`dyadic_window_sub160_5bit_collision_slope4_exponential_occupancy`, Wave19WholeSpace.lean, zero custom axioms)."
+    },
+    {
+      "hypothesis_id": "W20_H1_FULL_NONBLOCKTRI_3D_4D_QUADRATIC_NORM_AND_OMEGA14_DIAMOND17_BARRIER",
+      "branch": "P4.3",
+      "statement": "Full non-block-triangular .B + .T simultaneously top-row-and-subdiagonal-active d = 3 (3x3) or d >= 4 (4x4+) cones or non-linear quadratic / bilinear vector-norm (x^T Q x + u^T x) interpretations reduce TwoSided(2x3) c39 or TwoSided(2x6) c78, Wave 19 4-channel Farkas syzygies cover full non-block-triangular 3D/4D cones, .R-carrying leftAnchoredDP2Step admits 31..35-step cycles or k-spike / alternating-period [(w_1, a_1), (w_2, a_2)]^k ++ tails ++ [(w_sp, a_sp)] cycles, or 14-tier omega^14 rankings orient 17th solvable cousin T_diamond17.",
+      "status": "PROVED_BARRIER",
+      "minimal_witness_id": "ZPOS_C39_FULL_NONBLOCKTRI_3D_4D_AND_QUADRATIC_NORM_LOCK",
+      "secondary_witness_id": "ZPOS_COUSIN_DIAMOND17_CONE18_221360928240191817869_JUMP",
+      "failure_diagnosis": "Across ALL d : Nat, quadratic polarization + right-context (or two-sided context) monotonicity on Parikh vectors collapses ((Q + Q^T) x_lw)_k >= ((Q + Q^T) x_rw)_k to equality across all 39/39 rules of c39 and 78/78 rules of c78 in EVERY two-sided context (ctxL, ctxR) via `farkasMu0CoupledC39` / `farkasMu0CoupledC78`, while left-anchoring on .L-off-topleft-zero linear representations reduces non-trivial (Q_{0,0} + u_0 >= 1) quadratic dominance choice-free to linear v_0 dominance and .L-projection invariance forces Q[i, j] = 0 for (i, j) != (0, 0) and u_i = 0 for i >= 1 (`twosided_c39_c78_quadratic_bilinear_norm_impossibility` [choice-free]); meanwhile the 8-parameter d = 3 cone `fullNonBlockTriMat3DC39` / `fullNonBlockTriMat3DC78` and 9-parameter d >= 4 cones `fullNonBlockTriMat4DC39` / `fullNonBlockTriMat4DC78` & `fullNonBlockTriMatTowerAnyDC39` / `fullNonBlockTriMatTowerAnyDC78` (simultaneously top-row AND subdiagonal active in BOTH .B and .T, 39/39 and 78/78 = 100% strict matrix rules, escaping Wave 19 4-channel Farkas by +9 and +6) admit 0 strict v_0 drops via coupled (mu_0, beta * mu_1, alpha * mu_2, zeta * mu_3) Farkas syzygies (`simultaneous_d3_and_d4_full_nonblocktri_farkas_locks`); on `leftAnchoredDP2Step`, unconditional 1..35-cycle freedom holds across ALL DP2 words (separating M1 3335432903959477/267443361963083 at r = 34, A = 54) alongside symbolic arbitrary k-spike homogeneous & alternating-period exclusions and unconditional all-m (forall m >= 4, both even 2-spike and odd 3-spike `allMAltMultiSpikeBlocks`) d_mult = 7, 3227 * D .R-carrying DP2 exclusions (`leftAnchoredDP2_no_1_to_35_cycles_and_alternating_k_spike_exclusions`); meanwhile T_diamond17 adds Cone-18 /8 jumps (221360928240191817869 -> 83010348090071931701, Phi_2 +1.42x) defeating 14-tier omega^14 rankings (`cousin_diamond17_q6_noninteger_avoids_cone18` [choice-free], `cousin_diamond17_counter_model_separation` [`[]` axioms], `cousin_diamond17_global_convergence`, Wave20WholeSpaceCore.lean, Wave20WholeSpace.lean, zero custom axioms)."
+    },
+    {
+      "hypothesis_id": "W20_H2_16X16_T4U4_RESONANT_RAY_12X12_MOD243_SUFFICIENCY_AND_SEVEN_PIVOT_9BLOCK_BROX",
+      "branch": "P3.2",
+      "statement": "Symmetric rank-4 16x16 (T = 4, U = 4) admits zeros at u = 6..9 or possesses a resonant zero ray escaping simultaneous (2, 3)-adic tropical valuation congruences, Wave 19 mod-243 Q_u divisibility suffices to eliminate higher 12x12 (T = 4, U = 3) resonant rays (7*W, 26*W), (5*W, 34*W), (41*W, 38*W), (17*W, 4*W), or 7-pivot / non-Hensel 8-pivot Brox bounds eliminate m = 9 balanced and heterogeneous multi-spike tuples.",
+      "status": "FALSIFIED",
+      "minimal_witness_id": "LAURENT_16X16_T4U4_TROPICAL_2ADIC_3ADIC_AND_12X12_MOD729_RAY_5_34",
+      "secondary_witness_id": "M1_HET_MULTISPIKE_9BLOCK_NONHENSEL_ESCAPE",
+      "failure_diagnosis": "On symmetric rank-4 16x16 (T = 4, U = 4), projective P^1(F_p) sieves (p = 151, 37, 83, 41 for u = 6..9) lift global ZERO-FREE non-vanishing across 100% of W, K >= 1 to ALL u = 1..9, while universal dual (2, 3)-adic Newton-polygon tropical congruences 2^(17*u) | (det_16 - 2^(16*u)*3^(36*u)*K^24) and 3^(17*u) | (det_16 - 2^(36*u)*3^(16*u)*W^24) eliminate ALL resonant rays and prove cone-free forall u >= 1 non-vanishing whenever (K/gcd)%2 = 1 or (W/gcd)%3 != 0 plus uniform logarithmic zero-horizon u >= 10 and 2^((u+23)/24) <= K/gcd and 3^((u+23)/24) <= W/gcd (`laurent_16x16_t4u4_u6_to_9_tropical_2adic_3adic_and_log_zero_horizon`); on 12x12 (T = 4, U = 3), projective P^1(F_p) sieves (p = 73, 29, 101, 43 for u = 10..13) lift global non-vanishing to u = 2..13, while lifting 3-adic divisibility to 729 = 3^6 | Q_u(w', k') for odd u >= 15 (and 2187 = 3^7 | Q_u for odd u >= 17) eliminates higher resonant rays (7*W, 26*W), (5*W, 34*W) (where Q_17(5, 34) % 243 == 0!), (41*W, 38*W), and (17*W, 4*W) across ALL u >= 1 (`laurent_12x12_t4u3_u10_to_13_and_resonant_mod729_elimination`); on multi-spike & alternating-block Brox systems, general odd companion divisors d_mult in {3, 7, 15, 31, 73, 255} + `henselOddInvModPow2` + arbitrary k-spike tail collapse eliminate infinite alternating-period [(5, 3), (7, 3)]^k ++ [(9, 3*k + 12), (29, 9)] across ALL k >= 1 and `allMAltMultiSpikeBlocks` across ALL m >= 4 (both even 2-spike and odd 3-spike via 3227 * D), balanced m = 9 [(17, 2)^8, (17, 74)] (> 117x), convergent (41, 65) m = 9 [(4,2),(4,2),(8,8),(4,2),(4,2),(3,2),(5,2),(4,2),(5,2)] via 609 * D > 3x, and all lower-convergent (53, 84) m-block DP2 cycles (`m_block_alternating_k_spike_multiprime_hensel_brox_and_9block_elimination`, Wave20WholeSpaceCore.lean, Wave20WholeSpace.lean, zero custom axioms)."
+    },
+    {
+      "hypothesis_id": "W20_H3_COMPLETE_5GRAM_AND_SEVENTEEN_VAR_DEBRUIJN_EXP_PREIMAGE_WEIGHTS",
+      "branch": "P1.2",
+      "statement": "There exists an eventual (forall M_0 >= 3) positive rational Berg-Meinardus preimage weight w(n) = wNum(n)/wDen(n) (theta <= 1) built either from complete 32-variable binary 5-gram two-sided exponential weights in (c_00000(n) .. c_11111(n)) for SOME (B_00000 .. B_11111) in (0, infty)^32 or from 17-variable independent De Bruijn exponential weights in (binBitLength, binaryPopcount, binaryAltTransitions, c_001, c_111, c_0000, c_0011, c_0101, c_1111, c_00000, c_00011, c_00101, c_00111, c_01001, c_01011, c_01101, c_11111) for SOME (B_1 .. B_17) in (0, infty)^17.",
+      "status": "PROVED_BARRIER",
+      "minimal_witness_id": "ZPOS_PREIMAGE_5GRAM_PURE_311_TO_467_AND_3131_SYR2",
+      "secondary_witness_id": "ZPOS_PREIMAGE_4GRAM_PURE_139_TO_209_AND_1489_SYR",
+      "failure_diagnosis": "Exact universal binary De Bruijn / Kirchoff vertex-flow conservation identities on B(2, 4) holding across ALL n >= 16 reduce all 32 binary 5-grams (2 * c_{abcde}) linearly to the exact 17-coordinate independent basis (Stats9 + (2 * c_00000, 2 * c_00011, 2 * c_00101, 2 * c_00111, 2 * c_01001, 2 * c_01011, 2 * c_01101, 2 * c_11111)) up to bounded boundary indicators (`binary_five_gram_debruijn_syzygies` [choice-free]); pairing squared-weight superharmonicity preservation with sixteen explicit periodic Collatz preimage families across carry classes k_car in {0, 1, -1, -2} isolating all 8 new free 5-gram coordinates sequentially (`01001` -> `01011` -> `01101` -> `00011` -> `00101` -> `00111` -> `11111` -> `00000`) while keeping Wave 19 Stats9 = O(1) locks all 8 bases to 1 and reduces 100% of (0, infty)^17 AND 100% of (0, infty)^32 across ALL M_0 >= 3 directly to Wave 19 (`eventual_seventeen_var_and_complete_5gram_exp_impossibility`, Wave20WholeSpace.lean, zero custom axioms)."
+    },
+    {
+      "hypothesis_id": "W20_H4_LEN12_PREFIX_WEIGHT14_EXHAUSTION_AND_MOD2187_MOD6561_SUB4_STALLS",
+      "branch": "P5.3",
+      "statement": "At least one of the 216 surviving length-12 mod-4096 prefixes forces parityWeight(u) >= 14 across length >= 13 proper core extensions without lifting to mod 8192, OR 6-step Mod-2187 achieves span <= 18 (c = 3) or span <= 23 (< 4.0) or 7-step Mod-6561 achieves span <= 25 ternary-carry macro-encoding across all non-3-divisible states.",
+      "status": "FALSIFIED",
+      "minimal_witness_id": "ZPOS_DYADIC_ALLONES12_WEIGHT13_ESCAPE_AND_MOD2187_MOD6561_STALLS",
+      "secondary_witness_id": "ZPOS_DYADIC_ALLONES11_WEIGHT12_ESCAPE_AND_MOD729_STALL",
+      "failure_diagnosis": "All 216/216 surviving length-12 mod-4096 prefixes admit explicit surviving Mod373248 first-hit q = 0 escapes at w(u) <= 13 < 14 (including all-ones r = 4095 via [1]^12 ++ [0]^44 ++ [1]), proving 0/216 length-12 mod-4096 prefixes force w(u) >= 14, whereas lifting to length-13 mod-8192 yields exact 432 = 1 + 11 + 48 + 107 + 133 + 93 + 34 + 5 surviving prefixes where r = 8191 ([1]^13) forces w(u) >= 14 across 100% of length >= 14 proper extensions alongside complete mod-3188646 (2 * 3^13, 1062882/3188646 surviving classes, pref ++ replicate 14 true % 3188646 = 1594323) Markov bijectivity and 3^(w - 14) fiber equidistribution (`markovShift_mod3188646_bijection_and_mod8192_prefix432_lift`); meanwhile 6-step Mod-2187 stalls at 5 < 64 in span <= 18 (u_norm = 844) and 60 < 64 in span <= 23 (u_norm = 1564) and 7-step Mod-6561 stalls at 88 < 128 in span <= 25 (u_norm = 5938) (`mod2187_span18_span23_and_mod6561_span25_stalls_and_seven_step_macro_cert` [choice-free]), whereas normalized 4374-state 7-step Mod-6561 ternary-carry macro-encoding (`chooseSevenStepTernaryCarry6561`, >= 128 = 2^7 branches in 14 <= span <= 26, rate 7/26 > 1/4, strictly beating c = 4!) paired with 6-bit (s = 6) bottom multiplicative-dlog collision lifting modulo 3^14 = 4,782,969 (`bottom6BitBucket4782969` at stride = 27, coset = 0, max b_1 = 65, max e_1 = 91!) proves unconditional sub-125-threshold (M_0 = 124 <= 125, down from 159!) AND strictly steeper-than-1/4 exponential surviving-leaf occupancy >= 2^((7 * (M - 124)) / 26) (7 * 4 = 28 > 26!) across ALL M >= 124 at linear horizon L_max >= M (`dyadic_window_sub125_6bit_collision_rate_7_over_26_exponential_occupancy`, Wave20WholeSpace.lean, zero custom axioms)."
     }
   ]
 }
